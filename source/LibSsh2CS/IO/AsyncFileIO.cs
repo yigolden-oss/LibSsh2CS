@@ -56,6 +56,63 @@ internal static class AsyncFileIO
     /// <param name="cancellationToken">Cancellation token.</param>
     public static Task WriteAllTextAsync(string path, string content, CancellationToken cancellationToken)
     {
-        return File.WriteAllTextAsync(path, content, s_utf8NoBom, cancellationToken);
+        return WriteAtomicallyAsync(path, async (stream, token) =>
+        {
+            var writer = new StreamWriter(stream, s_utf8NoBom, leaveOpen: true);
+            await using (writer.ConfigureAwait(false))
+            {
+                await writer.WriteAsync(content.AsMemory(), token).ConfigureAwait(false);
+            }
+        }, cancellationToken);
+    }
+
+    internal static async Task WriteAtomicallyAsync(string path, Func<Stream, CancellationToken, Task> writeAsync,
+        CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        string destination = Path.GetFullPath(path);
+        string temporary = Path.Combine(Path.GetDirectoryName(destination)!, Path.GetRandomFileName());
+        var options = new FileStreamOptions
+        {
+            Mode = FileMode.CreateNew,
+            Access = FileAccess.Write,
+            Share = FileShare.None,
+            Options = FileOptions.Asynchronous,
+        };
+        if (!OperatingSystem.IsWindows())
+        {
+            options.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
+        }
+
+        // Only clean up a file we actually created. Closing the sibling must
+        // succeed before the atomic rename can make it visible to readers.
+        var stream = new FileStream(temporary, options);
+        try
+        {
+            await using (stream.ConfigureAwait(false))
+            {
+                await writeAsync(stream, cancellationToken).ConfigureAwait(false);
+            }
+
+            cancellationToken.ThrowIfCancellationRequested();
+            if (File.Exists(destination))
+            {
+                if (!OperatingSystem.IsWindows())
+                {
+                    File.SetUnixFileMode(temporary, File.GetUnixFileMode(destination));
+                }
+                // On Windows Replace also preserves the destination ACL.
+                File.Replace(temporary, destination, destinationBackupFileName: null);
+            }
+            else
+            {
+                File.Move(temporary, destination);
+            }
+        }
+        catch
+        {
+            File.Delete(temporary);
+            throw;
+        }
     }
 }

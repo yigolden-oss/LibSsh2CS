@@ -2,6 +2,7 @@ using System.Buffers.Binary;
 using System.IO.Pipelines;
 
 using LibSsh2CS.Transport;
+using LibSsh2CS.UnitTests.Transport;
 
 using Microsoft.Extensions.Time.Testing;
 
@@ -16,11 +17,9 @@ namespace LibSsh2CS.UnitTests;
 /// </summary>
 /// <remarks>
 /// All tests use <see cref="MockSshServer"/> for the handshake + encrypted
-/// post-handshake transport. The rekey callback is a counting stub (doesn't
-/// actually drive a second KEX — that would require the mock to implement a
-/// rekey KEX exchange, which is the domain of the live Docker tests).
-/// The goal is to verify the trigger fires at the right point in the data
-/// flow and the channel op continues normally afterward.
+/// post-handshake transport. Threshold tests count invocations of a stub
+/// callback. The in-flight data test runs a second exchange with the peer
+/// and reads through the transition to the new keys.
 /// </remarks>
 public class RekeyUnderLoadTests
 {
@@ -98,6 +97,52 @@ public class RekeyUnderLoadTests
             mock.Dispose();
             await session.DisposeAsync();
         }
+    }
+
+    [Fact]
+    public async Task ClientRekey_InFlightDataSurvivesUntilEof()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        var pool = new TrackingPayloadPool();
+        using var mock = new MockSshServer();
+        await using var session = new SshSession(TimeProvider.System, pool);
+        const string Banner = "SSH-2.0-LibSsh2CS_" + LibSsh2Version.Version;
+        Task server = mock.RunAsync(Banner, ct);
+        await session.HandshakeAsync(new DuplexPipeFromPipes(mock.ClientReader, mock.ClientWriter),
+            (_, _, _) => Task.FromResult(true), ct);
+        await server;
+
+        PacketWriter writer = mock.ServerPacketWriter!;
+        await writer.WritePacketAsync(PacketType.ChannelOpenConfirmation,
+            BuildOpenConfirmationPayload(0, 100, ChannelConstants.WindowDefault, ChannelConstants.PacketDefault), ct);
+        SshChannel channel = await session.OpenSessionAsync(ct);
+
+        using RawPacket open = await mock.ServerPacketReader!.ReadPacketAsync(ct);
+        Assert.Equal(PacketType.ChannelOpen, open.Type);
+
+        // All nine data frames are under the old key. EOF and CLOSE arrive
+        // under the new key, before the channel reader resumes.
+        byte[] expected = "123456789"u8.ToArray();
+        foreach (byte b in expected)
+        {
+            await writer.WritePacketAsync(PacketType.ChannelData, BuildChannelDataPayload(0, [b]), ct);
+        }
+        await Task.WhenAll(mock.ExchangeKeysAsync(Banner, ct), session.RekeyAsync(ct));
+        Assert.Equal(1, session.RekeyCount);
+        await writer.WritePacketAsync(PacketType.ChannelEof, BuildEofPayload(0), ct);
+        await writer.WritePacketAsync(PacketType.ChannelClose, BuildClosePayload(0), ct);
+
+        byte[] received = new byte[expected.Length + 1];
+        int total = 0;
+        int n;
+        while ((n = await channel.ReadAsync(received.AsMemory(total), ct)) > 0)
+        {
+            total += n;
+        }
+
+        Assert.Equal(expected, received.AsSpan(0, total).ToArray());
+        Assert.Equal(0, pool.Outstanding);
+        await channel.DisposeAsync();
     }
 
     // ── Large read with tiny byte threshold ───────────────────────────

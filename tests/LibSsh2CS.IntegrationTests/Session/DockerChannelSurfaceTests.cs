@@ -354,7 +354,7 @@ public sealed class DockerChannelSurfaceTests : IDisposable
             cancellationToken: ct);
 
         await using SshChannel channel = await session.OpenSessionAsync(ct);
-        await channel.ExecAsync("sleep 30", ct);
+        await StartSleepAsync(channel, ct);
 
         // Fire SIGINT at the remote sleep process.
         await channel.SignalAsync(SshSignal.Int, ct);
@@ -611,7 +611,7 @@ public sealed class DockerChannelSurfaceTests : IDisposable
             cancellationToken: ct);
 
         await using SshChannel channel = await session.OpenSessionAsync(ct);
-        await channel.ExecAsync("sleep 30", ct);
+        await StartSleepAsync(channel, ct);
 
         // Fire SIGUSR1 at the remote sleep process.
         await channel.SignalAsync(SshSignal.Usr1, ct);
@@ -623,6 +623,16 @@ public sealed class DockerChannelSurfaceTests : IDisposable
     }
 
     // ── Helpers ──────────────────────────────────────────────────────────────
+
+    private static async Task StartSleepAsync(SshChannel channel, CancellationToken ct)
+    {
+        // OpenSSH can acknowledge exec before its child has established the
+        // process group that receives signals. Wait for output from that group.
+        await channel.ExecAsync("printf R && exec sleep 30", ct);
+        byte[] ready = new byte[1];
+        Assert.Equal(1, await channel.ReadAsync(ready, ct));
+        Assert.Equal((byte)'R', ready[0]);
+    }
 
     /// <summary>
     /// Drains stdout into a string via repeated

@@ -1,4 +1,5 @@
 using System.Buffers;
+using System.Buffers.Binary;
 using System.IO.Pipelines;
 
 using LibSsh2CS.Util;
@@ -31,9 +32,8 @@ namespace LibSsh2CS.Transport;
 /// throws <see cref="SshException"/>(<see cref="SshErrorCode.SocketDisconnect"/>);
 /// SSH_MSG_IGNORE (2) and SSH_MSG_DEBUG (4) are silently discarded; SSH_MSG_EXT_INFO
 /// (7) is stashed for userauth (it carries <c>server-sig-algs</c>), retaining
-/// at most one copy; all other types are stashed for typed waiters. This inline
-/// dispatch happens before the strict-KEX policy check (matching
-/// <c>packet.c</c>'s order).
+/// at most one copy. The initial strict-KEX check precedes inline dispatch.
+/// Deferred connection packets retain wire order across typed waits.
 /// </para>
 /// <para>
 /// <b>Strict-KEX enforcement</b> (Terrapin mitigation, <c>packet.c:715-739</c>):
@@ -56,9 +56,11 @@ namespace LibSsh2CS.Transport;
 /// </remarks>
 internal sealed class PacketQueue : IDisposable
 {
-    // The stash is peer-controlled, so it is bounded per type and in total.
-    // Valid exchanges need only a few packets per type; the total cap keeps
-    // worst-case retained payloads in the low-megabyte range.
+    // Unexpected control packets have small per-type and total bounds.
+    // Legitimate in-flight channel data can fill a whole receive window
+    // during rekey. Bound both its retained bytes and the number of leases.
+    private const int MaxDeferredPackets = 4096;
+    private const int MaxDeferredBytes = 8 * 1024 * 1024;
     private const int MaxStashedPacketsPerType = 8;
     private const int MaxStashedPackets = 64;
     private const int MaxStashedExtInfoPackets = 1;
@@ -73,16 +75,17 @@ internal sealed class PacketQueue : IDisposable
     /// </summary>
     internal PacketReader Reader => _reader;
 
-    /// <summary>
-    /// Stashed packets keyed by type, awaiting a future
-    /// <see cref="WaitForTypeAsync"/>/<see cref="WaitForTypesAsync"/> call. Port
-    /// of libssh2's <c>session-&gt;packets</c> linked list — a dict-of-queues
-    /// gives O(1) type-filtered dequeue (vs libssh2's O(n) list scan, which is
-    /// fine there because the list is short).
-    /// </summary>
-    private readonly Dictionary<int, Queue<RawPacket>> _stash = [];
+    // A typed wait can skip earlier packets but must never reorder packets
+    // matching the same subsequent wait, including different message types.
+    private readonly LinkedList<RawPacket> _stash = new();
     private readonly object _stashLock = new();
-    private int _stashCount;
+    private readonly int[] _typeCounts = new int[256];
+    private readonly Dictionary<uint, uint> _deferredData = [];
+    private int _controlCount;
+    private int _stashedBytes;
+
+    internal Func<uint, uint>? AvailableWindow { get; set; }
+
     private bool _disposed;
 
     /// <summary>
@@ -127,15 +130,12 @@ internal sealed class PacketQueue : IDisposable
         lock (_stashLock)
         {
             _disposed = true;
-            foreach (Queue<RawPacket> packets in _stash.Values)
+            foreach (RawPacket packet in _stash)
             {
-                foreach (RawPacket packet in packets)
-                {
-                    packet.Dispose();
-                }
+                packet.Dispose();
             }
             _stash.Clear();
-            _stashCount = 0;
+            _deferredData.Clear();
         }
     }
 
@@ -156,6 +156,14 @@ internal sealed class PacketQueue : IDisposable
                 packet.Dispose();
                 throw new ObjectDisposedException(nameof(PacketQueue));
             }
+        }
+
+        // A frame containing only padding has no message number. Reject
+        // PacketReader's -1 sentinel before routing or indexing by type.
+        if (packet.Type < 0)
+        {
+            packet.Dispose();
+            throw new SshException(SshErrorCode.Proto, "SSH packet has no message number.");
         }
     }
 
@@ -426,15 +434,14 @@ internal sealed class PacketQueue : IDisposable
     /// </summary>
     /// <param name="types">The <c>SSH_MSG_*</c> types to wait for (any match).</param>
     /// <param name="cancellationToken">Cooperative cancellation.</param>
-    public async ValueTask<RawPacket> WaitForTypesAsync(int[] types, CancellationToken cancellationToken = default)
+    public ValueTask<RawPacket> WaitForTypesAsync(int[] types, CancellationToken cancellationToken = default)
+        => WaitForTypesCoreAsync(types, ReadTimeout, cancellationToken);
+
+    internal async ValueTask<RawPacket> WaitForTypesCoreAsync(int[] types, TimeSpan timeout, CancellationToken cancellationToken)
     {
-        // Fast path: check the stash for any of the requested types.
-        foreach (int t in types)
+        if (TryTakeFirstMatching(types, out RawPacket stashed))
         {
-            if (TryTakeStashed(t, out RawPacket stashed))
-            {
-                return stashed;
-            }
+            return stashed;
         }
 
         // For strict-KEX, the "expected" set is the whole array. We can't
@@ -450,9 +457,9 @@ internal sealed class PacketQueue : IDisposable
             StrictKex = false;
         }
 
-        // The C's requirev deadline (packet.c:1633-1642) covers the whole
-        // wait, including inline-dispatched packets.
-        var deadline = new ReadDeadline(ReadTimeout, TimeProvider);
+        // A cooperative reader may serve concurrent operations with independent
+        // deadlines. Those callers supply their own cancellation token.
+        var deadline = new ReadDeadline(timeout, TimeProvider);
         CancellationTokenSource? timeoutSource = null;
         ITimer? timeoutTimer = null;
         try
@@ -469,6 +476,11 @@ internal sealed class PacketQueue : IDisposable
 
                 if (await TryHandleInlineAsync(pkt, cancellationToken).ConfigureAwait(false))
                 {
+                    // An inline rekey can itself have deferred connection traffic.
+                    if (TryTakeFirstMatching(types, out stashed))
+                    {
+                        return stashed;
+                    }
                     continue;
                 }
 
@@ -499,17 +511,34 @@ internal sealed class PacketQueue : IDisposable
     /// <c>server-sig-algs</c> for RSA-SHA2 selection.
     /// </summary>
     public bool TryTakeStashed(int type, out RawPacket packet)
+        => TryTakeFirstMatching([type], out packet);
+
+    private bool TryTakeFirstMatching(ReadOnlySpan<int> types, out RawPacket packet)
     {
         lock (_stashLock)
         {
-
-            if (_stash.TryGetValue(type, out Queue<RawPacket>? q) && q.Count > 0)
+            for (LinkedListNode<RawPacket>? node = _stash.First; node is not null; node = node.Next)
             {
-                packet = q.Dequeue();
-                _stashCount--;
-                if (q.Count == 0)
+                if (!types.Contains(node.Value.Type))
                 {
-                    _stash.Remove(type);
+                    continue;
+                }
+
+                packet = node.Value;
+                _stash.Remove(node);
+                _typeCounts[packet.Type]--;
+                _stashedBytes -= packet.Payload.Length;
+                uint bytes = ChannelDataSize(packet, out uint id);
+                if (bytes > 0)
+                {
+                    if ((_deferredData[id] -= bytes) == 0)
+                    {
+                        _deferredData.Remove(id);
+                    }
+                }
+                else
+                {
+                    _controlCount--;
                 }
 
                 return true;
@@ -532,16 +561,17 @@ internal sealed class PacketQueue : IDisposable
     /// </summary>
     /// <remarks>
     /// Does inline dispatch (DISCONNECT/IGNORE/DEBUG/EXT_INFO/server-KEXINIT)
-    /// exactly like <see cref="WaitForTypesAsync"/> — packets consumed inline
-    /// return <see langword="false"/> here so the caller re-attempts. Inline
+    /// like <see cref="WaitForTypesAsync"/>. After inline dispatch, check
+    /// for older deferred packets again before reading more input. Inline
     /// handling is synchronous for DISCONNECT/IGNORE/DEBUG (which never block)
     /// but the server-KEXINIT branch (<see cref="RekeyTriggerAsync"/>) MAY
     /// await — so this method is async.
     /// </remarks>
     /// <param name="cancellationToken">Inherited from the calling pumper.</param>
+    /// <param name="deferredTypes">Drain older packets of these types before reading new input.</param>
     /// <returns>A <see cref="RawPacket"/> whose <see cref="RawPacket.HasPacket"/>
     /// is true if a packet was read; otherwise <c>default</c>.</returns>
-    public async ValueTask<RawPacket> TryTakeAvailableAsync(CancellationToken cancellationToken)
+    public async ValueTask<RawPacket> TryTakeAvailableAsync(CancellationToken cancellationToken, int[]? deferredTypes = null)
     {
         // Loop instead of recurse. A flood of inline-handled
         // packets (SSH_MSG_IGNORE / SSH_MSG_DEBUG — both legal to coalesce;
@@ -550,6 +580,11 @@ internal sealed class PacketQueue : IDisposable
         while (true)
         {
             ThrowIfDisposed();
+            if (deferredTypes is not null && TryTakeFirstMatching(deferredTypes, out RawPacket deferred))
+            {
+                return deferred;
+            }
+
             if (!_reader.TryReadPacket(out RawPacket pkt, out bool isCompleted, cancellationToken))
             {
                 // No full packet immediately available. Either the pipe is empty
@@ -577,10 +612,8 @@ internal sealed class PacketQueue : IDisposable
     }
 
     /// <summary>
-    /// Stashes a packet for a future typed waiter. Port of
-    /// <c>_libssh2_packet_add</c>'s queue-insert path (<c>packet.c:910+</c>).
-    /// Packets beyond the per-type bound are dropped, and exceeding the total
-    /// bound aborts the read with a protocol error.
+    /// Stash in arrival order. The connection layer may be suspended for a
+    /// typed KEX wait, so a valid channel packet cannot be silently discarded.
     /// </summary>
     private void AddStash(RawPacket packet)
     {
@@ -592,32 +625,62 @@ internal sealed class PacketQueue : IDisposable
                 return;
             }
 
-            int perTypeLimit = packet.Type == PacketType.ExtInfo
-                ? MaxStashedExtInfoPackets
-                : MaxStashedPacketsPerType;
-            if (_stash.TryGetValue(packet.Type, out Queue<RawPacket>? q)
-                && q.Count >= perTypeLimit)
+            uint bytes = ChannelDataSize(packet, out uint id);
+            bool connectionPacket = !InitialKex && AvailableWindow is not null
+                && packet.Type is >= PacketType.GlobalRequest and <= PacketType.RequestFailure
+                    or >= PacketType.ChannelOpen and <= PacketType.ChannelFailure;
+            int limit = packet.Type == PacketType.ExtInfo ? MaxStashedExtInfoPackets : MaxStashedPacketsPerType;
+            if (!connectionPacket && bytes == 0 && _typeCounts[packet.Type] >= limit)
             {
                 packet.Dispose();
                 return;
             }
 
-            if (_stashCount >= MaxStashedPackets)
+            if (_stash.Count >= MaxDeferredPackets || packet.Payload.Length > MaxDeferredBytes - _stashedBytes
+                || (bytes == 0 && _controlCount >= MaxStashedPackets))
             {
                 packet.Dispose();
-                throw new SshException(SshErrorCode.Proto,
-                    "unexpected packet stash limit exceeded");
+                throw new SshException(SshErrorCode.Proto, "unexpected packet stash limit exceeded");
             }
 
-            if (q is null)
+            if (bytes > 0)
             {
-                q = new Queue<RawPacket>();
-                _stash[packet.Type] = q;
+                uint pending = _deferredData.GetValueOrDefault(id);
+                uint window = AvailableWindow?.Invoke(id) ?? ChannelConstants.WindowDefault;
+                if (pending + bytes > window)
+                {
+                    packet.Dispose();
+                    throw new SshException(SshErrorCode.Proto, "Deferred data exceeds the channel receive window.");
+                }
+                _deferredData[id] = pending + bytes;
+            }
+            else
+            {
+                _controlCount++;
             }
 
-            q.Enqueue(packet);
-            _stashCount++;
+            _stash.AddLast(packet);
+            _typeCounts[packet.Type]++;
+            _stashedBytes += packet.Payload.Length;
         }
+    }
+
+    private static uint ChannelDataSize(RawPacket packet, out uint id)
+    {
+        int header = packet.Type switch
+        {
+            PacketType.ChannelData => 9,
+            PacketType.ChannelExtendedData => 13,
+            _ => 0,
+        };
+        if (header == 0 || packet.Payload.Length <= header)
+        {
+            id = 0;
+            return 0;
+        }
+
+        id = BinaryPrimitives.ReadUInt32BigEndian(packet.Payload.Span.Slice(1));
+        return (uint)(packet.Payload.Length - header);
     }
 
     /// <summary>

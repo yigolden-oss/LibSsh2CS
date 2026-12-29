@@ -16,6 +16,35 @@ namespace LibSsh2CS.UnitTests.Session;
 /// </summary>
 public class RekeyReentryTests
 {
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task RepeatedRekey_PreservesInitialStrictKex_WhenServerMarkerChanges(bool initiallyStrict)
+    {
+        const string Banner = "SSH-2.0-LibSsh2CS_" + LibSsh2Version.Version;
+        using var stop = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        stop.CancelAfter(TimeSpan.FromSeconds(10));
+        CancellationToken ct = stop.Token;
+        using var mock = new MockSshServer { AdvertiseStrictKex = initiallyStrict };
+        await using var session = new SshSession();
+
+        await Task.WhenAll(mock.RunAsync(Banner, ct),
+            session.HandshakeAsync(new DuplexPipeFromPipes(mock.ClientReader, mock.ClientWriter),
+                verifyHostKeyAsync: (_, _, _) => Task.FromResult(true), ct));
+        Assert.Equal(initiallyStrict, session.Queue!.StrictKex);
+
+        // The initial mode controls the sequence after EVERY NEWKEYS. A lost
+        // reset can remain hidden until the second rekey uses the new mode.
+        mock.AdvertiseStrictKex = !initiallyStrict;
+        for (int i = 0; i < 2; i++)
+        {
+            await Task.WhenAll(mock.ExchangeKeysAsync(Banner, ct), session.RekeyAsync(ct));
+            Assert.Equal(mock.ServerPacketWriter!.Seqno, session.Queue.Reader.Seqno);
+            Assert.Equal(mock.ServerPacketReader!.Seqno, session.Writer!.Seqno);
+            Assert.Equal(initiallyStrict, session.Writer.Seqno == 0);
+        }
+    }
+
     [Fact]
     public async Task Rekey_ConcurrentSecondCall_ThrowsProto_AndOnlyOneKexInitSent()
     {

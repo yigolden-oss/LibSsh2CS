@@ -31,6 +31,43 @@ public class UnixSocketAgentTransportTests
     // ════════════════════════════════════════════════════════════════════════
 
     [Fact]
+    public async Task Agent_CancelInFlight_ClearsConnectionAndAllowsReconnect()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        (string path, Socket listener) = await CreateListenerAsync(ct);
+        try
+        {
+            await using var agent = new SshAgent(path);
+            await agent.ConnectAsync(ct);
+            using Socket peer = await listener.AcceptAsync(ct);
+            using var stop = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            Task<IReadOnlyList<SshAgentIdentity>> listing = agent.ListIdentitiesAsync(stop.Token);
+            await ReadRequestAsync(peer, ct);
+
+            using var queued = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            Task<IReadOnlyList<SshAgentIdentity>> pending = agent.ListIdentitiesAsync(queued.Token);
+            await queued.CancelAsync();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => pending);
+            Assert.True(agent.IsConnected);
+
+            await stop.CancelAsync();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => listing);
+            Assert.False(agent.IsConnected);
+
+            await agent.ConnectAsync(ct);
+            using Socket reconnected = await listener.AcceptAsync(ct);
+            Task<IReadOnlyList<SshAgentIdentity>> retried = agent.ListIdentitiesAsync(ct);
+            await ServeOneTransaction(reconnected, [12, 0, 0, 0, 0], ct);
+            Assert.Empty(await retried);
+            Assert.True(agent.IsConnected);
+        }
+        finally
+        {
+            TryCleanup(path, listener);
+        }
+    }
+
+    [Fact]
     public async Task Connect_NoSSHAuthSockEnv_Throws()
     {
         // Clear SSH_AUTH_SOCK if set in the test environment.

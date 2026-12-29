@@ -39,6 +39,8 @@
 
   <ItemGroup>
     <Using Include="Xunit" />
+    <!-- Share the encrypted peer for packet schedules that cannot be controlled in sshd. -->
+    <Compile Include="..\LibSsh2CS.UnitTests\MockSshServer.cs" Link="TestKit\MockSshServer.cs" />
   </ItemGroup>
 
   <ItemGroup>

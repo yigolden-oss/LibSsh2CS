@@ -315,18 +315,14 @@ public class SshListenerTests
         ListenerHarness h = await ListenAndReplyAsync(
             host: "0.0.0.0", port: 6001, replyBoundPort: null);
 
-        Task<SshChannel> acceptTask = Task.Run(() => h.Listener.AcceptAsync(
-            cancellationToken), cancellationToken);
+        Task<SshChannel> acceptTask = h.Listener.AcceptAsync(cancellationToken);
+        Assert.False(acceptTask.IsCompleted);
 
-        // Give the accept call a moment to park.
-        await Task.Delay(50, cancellationToken);
-
-        // Enqueue from a different task.
-        SshChannel ch = h.CreateAndRegisterChannel();
-        Assert.True(h.Listener.TryEnqueueAccept(ch));
-
-        SshChannel accepted = await acceptTask;
-        Assert.Same(ch, accepted);
+        byte[] open = ForwardedChannelOpenTests.BuildForwardedTcpipPayload(
+            7, ChannelConstants.WindowDefault, ChannelConstants.PacketDefault, "0.0.0.0", 6001, "127.0.0.1", 1234);
+        await h.ServerWriter.WriteAsync(FrameCleartextPacket(PacketType.ChannelOpen, open), cancellationToken);
+        SshChannel accepted = await acceptTask.WaitAsync(TimeSpan.FromSeconds(3), cancellationToken);
+        Assert.Equal(7u, accepted.RemoteId);
 
         await h.Listener.DisposeAsync();
     }
@@ -338,10 +334,8 @@ public class SshListenerTests
         ListenerHarness h = await ListenAndReplyAsync(
             host: "0.0.0.0", port: 6002, replyBoundPort: null);
 
-        Task<SshChannel> acceptTask = Task.Run(() => h.Listener.AcceptAsync(
-            cancellationToken), cancellationToken);
-
-        await Task.Delay(50, cancellationToken);
+        Task<SshChannel> acceptTask = h.Listener.AcceptAsync(cancellationToken);
+        Assert.False(acceptTask.IsCompleted);
         await h.Listener.DisposeAsync();   // wake the waiter with IsDisposed=true
 
         SshException ex = await Assert.ThrowsAsync<SshException>(() => acceptTask);
@@ -356,11 +350,9 @@ public class SshListenerTests
             host: "0.0.0.0", port: 6003, replyBoundPort: null);
 
         Task<SshChannel>[] acceptTasks = Enumerable.Range(0, 3)
-            .Select(_ => Task.Run(() => h.Listener.AcceptAsync(cancellationToken), cancellationToken))
+            .Select(_ => h.Listener.AcceptAsync(cancellationToken))
             .ToArray();
-
-        // Give all three accept calls a moment to park on the semaphore.
-        await Task.Delay(100, cancellationToken);
+        Assert.All(acceptTasks, task => Assert.False(task.IsCompleted));
 
         await h.Listener.DisposeAsync();
 
@@ -429,12 +421,6 @@ public class SshListenerTests
 
         h.Listener = await listenTask;
 
-        // Complete the inbound pipe so subsequent channel DisposeAsync calls
-        // observe EOF immediately and don't block waiting for a peer CLOSE
-        // that the test will never send. Tests that need to send more
-        // inbound packets after this point should construct their own harness
-        // instead of using this helper.
-        h.CompleteInbound();
         return h;
     }
 
@@ -469,6 +455,7 @@ public class SshListenerTests
         {
             Session.SetWriterForTest(ClientWriter);
             Session.SetChannelRouterForTest(Router);
+            Router.ConfigureListenerLookup(Session.TryGetListener);
         }
 
         public void CompleteInbound() => _s2c.Writer.Complete();

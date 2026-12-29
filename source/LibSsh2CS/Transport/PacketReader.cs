@@ -185,41 +185,17 @@ internal sealed class PacketReader : IAsyncDisposable
         while (true)
         {
             ReadResult result = await _reader.ReadAsync(cancellationToken).ConfigureAwait(false);
-            if (result.IsCanceled)
+            bool empty = result.Buffer.IsEmpty;
+            if (TryConsumeRead(result, out RawPacket packet, cancellationToken))
             {
-                throw new OperationCanceledException(cancellationToken);
+                return packet;
             }
 
-            if (result.IsCompleted && result.Buffer.IsEmpty)
-            {
-                throw new SshException(SshErrorCode.SocketDisconnect,
-                    "Pipe completed before a full packet arrived");
-            }
-
-            ReadOnlySequence<byte> buffer = result.Buffer;
-            if (TryReadPacket(buffer, out RawPacket packet, out SequencePosition consumedTo))
-            {
-                try
-                {
-                    _reader.AdvanceTo(consumedTo);
-                    return packet;
-                }
-                catch
-                {
-                    packet.Dispose();
-                    throw;
-                }
-            }
-
-            // Not enough data yet — examine the whole buffer (signal the pipe to
-            // buffer more) and loop. A completed pipe with buffered bytes can
-            // never produce a full frame: the peer closed mid-packet, so report
-            // the truncation instead of retrying the same buffer forever.
-            _reader.AdvanceTo(buffer.Start, buffer.End);
             if (result.IsCompleted)
             {
-                throw new SshException(SshErrorCode.SocketDisconnect,
-                    "truncated packet at EOF");
+                throw new SshException(SshErrorCode.SocketDisconnect, empty
+                    ? "Pipe completed before a full packet arrived"
+                    : "truncated packet at EOF");
             }
         }
     }
@@ -255,49 +231,52 @@ internal sealed class PacketReader : IAsyncDisposable
             return false;
         }
 
+        bool parsed = TryConsumeRead(result, out packet, cancellationToken);
+        isCompleted = !parsed && result.IsCompleted;
+        return parsed;
+    }
+
+    // ReadAsync and TryRead both require one AdvanceTo for every result,
+    // including cancellation, EOF and a decoder exception. The caller owns
+    // the pipe and must be able to read it again after the session exits.
+    private bool TryConsumeRead(ReadResult result, out RawPacket packet, CancellationToken cancellationToken)
+    {
+        ReadOnlySequence<byte> buffer = result.Buffer;
         if (result.IsCanceled)
         {
-            _reader.AdvanceTo(result.Buffer.Start);
+            _reader.AdvanceTo(buffer.Start);
             throw new OperationCanceledException(cancellationToken);
         }
 
-        if (result.IsCompleted && result.Buffer.IsEmpty)
+        bool parsed;
+        SequencePosition consumedTo;
+        try
         {
-            // PipeReader.TryRead enters the "reading in progress"
-            // state when it returns true (data OR completed). We MUST call
-            // AdvanceTo to clear it, or the next ReadAsync/TryRead throws
-            // "Reading is already in progress". The pre-fix code returned here
-            // without advancing, which stranded the pipe when DrainAvailablePacketsAsync
-            // was called on a completed pipe (e.g., the second channel's open
-            // after the test harness completed the inbound pipe).
-            _reader.AdvanceTo(result.Buffer.End);
-            isCompleted = true;
+            parsed = TryReadPacket(buffer, out packet, out consumedTo);
+        }
+        catch
+        {
+            _reader.AdvanceTo(buffer.Start, buffer.End);
+            throw;
+        }
+
+        if (!parsed)
+        {
+            // Keep a partial frame until more bytes arrive.
+            _reader.AdvanceTo(buffer.Start, buffer.End);
             return false;
         }
 
-        ReadOnlySequence<byte> buffer = result.Buffer;
-        bool pipeCompleted = result.IsCompleted;
-        if (TryReadPacket(buffer, out RawPacket pkt, out SequencePosition consumedTo))
+        try
         {
-            try
-            {
-                _reader.AdvanceTo(consumedTo);
-                packet = pkt;
-                return true;
-            }
-            catch
-            {
-                pkt.Dispose();
-                throw;
-            }
+            _reader.AdvanceTo(consumedTo);
+            return true;
         }
-
-        // Partial packet buffered — don't consume; the next blocking read will
-        // fill it out. If the pipe is completed, those bytes can never complete
-        // a frame: report EOF so the caller stops waiting for more data.
-        _reader.AdvanceTo(buffer.Start, buffer.End);
-        isCompleted = pipeCompleted;
-        return false;
+        catch
+        {
+            packet.Dispose();
+            throw;
+        }
     }
 
     private bool TryReadPacket(ReadOnlySequence<byte> buffer, out RawPacket packet,

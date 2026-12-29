@@ -18,45 +18,18 @@ namespace LibSsh2CS.Transport;
 /// </summary>
 /// <remarks>
 /// <para>
-/// <b>The single-reader problem.</b> The underlying <see cref="PacketQueue"/>
-/// reads one transport stream shared by every channel. When any channel calls
-/// <see cref="WaitAsync"/> to await its reply (or pump for data), packets for
-/// OTHER channels may arrive and must be routed to their buffers rather than
-/// stashed. This class is that routing layer: <see cref="WaitAsync"/> pulls
-/// packets, routes the channel-async types (93–98), and returns only the reply
-/// types the caller asked for.
+/// <b>Cooperative reading.</b> One caller owns <see cref="_pumpLock"/>
+/// while reading and dispatching packets for the whole session. Channel
+/// operations, global requests and listener accepts can all take this role.
+/// Contending callers register a signal, check their condition again and
+/// retry the lock before parking. Every release wakes parked callers, even
+/// if the active reader was canceled. Writes proceed independently.
 /// </para>
 /// <para>
-/// <b>Cooperative pumper model.</b> A cooperative pumper serializes reads
-/// from the underlying <see cref="System.IO.Pipelines.PipeReader"/> and allows
-/// concurrent <c>await</c>s across channels on the same session while
-/// preserving the codebase "no background pump" rule:
-/// <list type="bullet">
-/// <item>Exactly one task at a time is the <b>active pumper</b>, owning the
-/// read+route critical section via <see cref="_pumpLock"/>.</item>
-/// <item>All other channel ops that need to wait for state register a
-/// <see cref="TaskCompletionSource{TResult}"/> keyed by
-/// <see cref="SshChannel.LocalId"/> in <see cref="_signals"/> and
-/// <c>await</c> it.</item>
-/// <item>When the active pumper routes a packet to a waiting channel, it sets
-/// that channel's signal via <see cref="SignalChannel"/>.</item>
-/// <item>A channel that wants to pump but can't acquire the lock registers its
-/// signal and awaits; a channel that <i>can</i> acquire the lock becomes the
-/// pumper.</item>
-/// </list>
-/// Writes (<see cref="PacketWriter.WritePacketAsync"/>) do <b>not</b> need the
-/// pump lock — they go out independently. This is what avoids the deadlock:
-/// channel A can be blocked reading while channel B writes successfully,
-/// prompting the server to send A's data.
-/// </para>
-/// <para>
-/// <b>Per-channel reply slot.</b> Reply packets (91/92/99/100) carry the
-/// recipient channel id at offset 1. The cooperative pumper stashes them in
-/// <see cref="_pendingReplies"/> keyed by recipient id and signals the channel,
-/// which then retrieves the reply via <see cref="TryTakePendingReply"/>. This
-/// fixes a latent bug in the legacy type-only stash where channel A's exec
-/// reply could be consumed by channel B's exec wait if both were concurrently
-/// pending.
+/// <b>Reply ownership.</b> A channel serializes its requests. Replies for
+/// canceled sends consume their positions before the next live request can
+/// receive a reply. Global replies have no recipient ID, so all global
+/// requests that ask for replies share one sequence, including keepalives.
 /// </para>
 /// <para>
 /// <b>Legacy entry points.</b> <see cref="WaitAsync(int[], CancellationToken)"/>
@@ -80,8 +53,9 @@ namespace LibSsh2CS.Transport;
 /// <c>exit-signal</c> into channel state; reply <c>CHANNEL_FAILURE</c> for any
 /// request with <c>want_reply=TRUE</c> (<c>packet.c:1117-1209</c>).</item>
 /// <item><c>CHANNEL_OPEN_CONFIRMATION</c> (91), <c>CHANNEL_OPEN_FAILURE</c>
-/// (92), <c>CHANNEL_SUCCESS</c> (99), <c>CHANNEL_FAILURE</c> (100): NOT routed
-/// — returned to the caller of <see cref="WaitAsync"/> as replies.</item>
+/// (92), <c>CHANNEL_SUCCESS</c> (99), <c>CHANNEL_FAILURE</c> (100) are
+/// routed to the recipient's reply slot. Confirmation applies the initial
+/// window before any later adjustment is processed.</item>
 /// </list>
 /// Packets whose recipient channel is not registered are silently dropped
 /// (parity <c>packet.c:973-978</c> for DATA, <c>1094-1096</c> for EOF,
@@ -127,23 +101,19 @@ internal sealed class ChannelRouter : IDisposable
     private RekeyPolicy? _rekeyPolicy;
     private Func<CancellationToken, Task>? _rekeyAsyncCallback;
 
-    // ── Global-request state ──────────────────────────────
-    //
-    // Single-slot plumbing for outbound SSH_MSG_GLOBAL_REQUESTs that have
-    // want_reply=TRUE (keepalive with replies, tcpip-forward listen setup,
-    // cancel-tcpip-forward, hostkeys-prove-00@openssh.com, etc.). The cooperative pumper
-    // completes _globalReplyTcs when it routes an inbound REQUEST_SUCCESS (81)
-    // or REQUEST_FAILURE (82). The single-slot semaphore serializes concurrent
-    // SendGlobalRequestAsync callers — at most one outstanding want_reply=TRUE
-    // request per session at a time. (libssh2 itself has no such restriction
-    // in principle, but in practice only one fires at a time; the single-slot
-    // model keeps the dispatch path trivial.)
-    //
-    // Inbound SSH_MSG_GLOBAL_REQUEST (80) from the server is auto-failed with
-    // a REQUEST_FAILURE reply (libssh2 parity — the C library does not handle
-    // any inbound global request types itself).
-    private readonly SemaphoreSlim _globalReplyLock = new(1, 1);
-    private TaskCompletionSource<RawPacket>? _globalReplyTcs;
+    // Global replies carry no identifier. Number reply-bearing sends under
+    // one send lock, including fire-and-forget keepalives, and count received
+    // replies in the same order. Only callers still waiting need a slot.
+    private readonly SemaphoreSlim _globalSendLock = new(1, 1);
+    private readonly Dictionary<long, GlobalReply> _globalReplies = [];
+    private long _globalSent;
+    private long _globalReceived;
+
+    private sealed class GlobalReply(Action<RawPacket>? onSuccess)
+    {
+        internal Action<RawPacket>? OnSuccess { get; } = onSuccess;
+        internal TaskCompletionSource<RawPacket> Completion { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    }
 
     /// <summary>Registered channels keyed by <see cref="SshChannel.LocalId"/>.</summary>
     private readonly Dictionary<uint, SshChannel> _byLocalId = [];
@@ -156,7 +126,7 @@ internal sealed class ChannelRouter : IDisposable
     /// </summary>
     private uint _nextLocalId;
     private readonly object _registryLock = new();
-    private bool _disposed;
+    private volatile bool _disposed;
 
     // ── Cooperative pumper state ────────────────────────
     //
@@ -176,10 +146,12 @@ internal sealed class ChannelRouter : IDisposable
     /// semaphore to become the next pumper.
     /// </summary>
     private readonly SemaphoreSlim _pumpLock = new(1, 1);
+    private readonly CancellationTokenSource _stopping = new();
 
     /// <summary>
-    /// Per-channel "state-changed" signal registry, keyed by
-    /// <see cref="SshChannel.LocalId"/>. Each entry is a set of
+    /// Signals keyed by <see cref="SshChannel.LocalId"/> or by
+    /// <see cref="SessionSignal"/> for global requests and accepts.
+    /// Each entry is a set of
     /// <see cref="TaskCompletionSource{TResult}"/>s for the tasks currently
     /// awaiting state change on that channel. Multiple waiters per channel are
     /// supported so that the same channel can have, e.g., a <c>ReadAsync</c>
@@ -202,22 +174,24 @@ internal sealed class ChannelRouter : IDisposable
     /// one another, so no signal can be lost to registry mutation.
     /// </para>
     /// <para>
-    /// Empty lists are intentionally left in the dictionary (removing them
-    /// would race a concurrent <c>GetOrAdd</c> re-attach and re-introduce the
-    /// lost-signal window); the growth is bounded by the number of distinct
-    /// channel ids and dies with the router.
+    /// An empty list remains registered until its channel is unregistered
+    /// or the session ends, so a signal and a new waiter use the same list.
     /// </para>
     /// </remarks>
-    private readonly ConcurrentDictionary<uint, List<TaskCompletionSource<bool>>> _signals = new();
+    private readonly ConcurrentDictionary<long, List<TaskCompletionSource<bool>>> _signals = new();
+    private const long SessionSignal = -1; // Outside the uint channel-id space.
 
     /// <summary>
     /// Per-channel pending-reply slot, keyed by recipient channel id. The
     /// active pumper stores reply packets (91/92/99/100) here and signals the
-    /// channel; <see cref="WaitForReplyAsync"/> consumes them via
-    /// <see cref="TryTakePendingReply"/>. Replaces the legacy type-only
-    /// stash for reply packets (which conflated replies for different channels).
+    /// channel. <see cref="WaitForReplyAsync"/> consumes a matching reply
+    /// under the same lock that records abandoned requests.
     /// </summary>
-    private readonly ConcurrentDictionary<uint, RawPacket> _pendingReplies = new();
+    private readonly Dictionary<uint, RawPacket> _pendingReplies = [];
+
+    // One serialized caller can wait per channel. Canceled sends still
+    // consume replies in wire order, but need no retained packet or task.
+    private readonly Dictionary<uint, long> _abandonedRequests = [];
 
     /// <summary>
     /// Defensive upper bound on retained reply slots. A slot is created only
@@ -261,6 +235,8 @@ internal sealed class ChannelRouter : IDisposable
     public ChannelRouter(PacketQueue queue, PacketWriter writer)
     {
         _queue = queue;
+        _queue.AvailableWindow = id => TryGet(id, out SshChannel? channel)
+            ? channel.AvailableReceiveWindow : ChannelConstants.WindowDefault;
         _writer = writer;
     }
 
@@ -306,10 +282,7 @@ internal sealed class ChannelRouter : IDisposable
     /// Sends an <c>SSH_MSG_GLOBAL_REQUEST</c> (80) and, when
     /// <paramref name="wantReply"/> is <see langword="true"/>, awaits the
     /// peer's <c>REQUEST_SUCCESS</c> (81) or <c>REQUEST_FAILURE</c> (82).
-    /// Single-slot serialized: at most one outstanding <c>wantReply=true</c>
-    /// global request per session at a time. Used by listener setup
-    /// (<c>tcpip-forward</c>), and listener teardown
-    /// (<c>cancel-tcpip-forward</c>).
+    /// Sends are serialized independently of the reply wait.
     /// </summary>
     /// <param name="name">The ASCII request name (e.g. <c>"keepalive@libssh2.org"</c>,
     /// <c>"tcpip-forward"</c>, <c>"cancel-tcpip-forward"</c>).</param>
@@ -331,109 +304,129 @@ internal sealed class ChannelRouter : IDisposable
     internal Task<RawPacket> SendGlobalRequestAsync(
         string name, ReadOnlyMemory<byte> extra, bool wantReply, CancellationToken cancellationToken)
         => SendGlobalRequestAsync(name, extra.Length, extra,
-            static (destination, state) => state.Span.CopyTo(destination), wantReply, cancellationToken);
+            static (destination, state) => state.Span.CopyTo(destination), wantReply,
+            discardReply: false, onSuccess: null, cancellationToken);
 
     internal async Task<RawPacket> SendGlobalRequestAsync<TState>(
         string name, int extraLength, TState state, PacketWriter.ExtraWriter<TState> writeExtra,
-        bool wantReply, CancellationToken cancellationToken)
+        bool wantReply, bool discardReply, Action<RawPacket>? onSuccess, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(name);
-
-        // Serialize want_reply=TRUE requests so the single-slot TCS dispatch
-        // path is unambiguous. want_reply=FALSE requests need not hold the
-        // lock across the wait (there is no wait) but holding it across the
-        // send avoids interleaving replies with later want_reply=TRUE sends.
-        await _globalReplyLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+        GlobalReply? pending;
+        long position;
+        await _globalSendLock.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            await _writer.WriteGlobalRequestPacketAsync(name, wantReply, extraLength, state, writeExtra, cancellationToken)
-                .ConfigureAwait(false);
-
+            _stopping.Token.ThrowIfCancellationRequested();
             if (!wantReply)
             {
+                await _writer.WriteGlobalRequestPacketAsync(name, false, extraLength, state, writeExtra, cancellationToken)
+                    .ConfigureAwait(false);
                 return default;
             }
 
-            // Register a fresh single-slot TCS so the next inbound 81/82
-            // (routed by RouteRoutableAsync) completes it. Drive the
-            // cooperative pump in a loop until our TCS completes — mirrors the
-            // pattern in WaitForReplyAsync but for session-scoped replies
-            // (81/82 carry no recipient channel id).
-            var tcs = new TaskCompletionSource<RawPacket>(
-                TaskCreationOptions.RunContinuationsAsynchronously);
-            _globalReplyTcs = tcs;
+            pending = discardReply ? null : new GlobalReply(onSuccess);
+            // Publish before the transport can expose any bytes to another
+            // reader. A reply can arrive while the flush is still suspended.
+            lock (_globalReplies)
+            {
+                ObjectDisposedException.ThrowIf(_disposed, this);
+                position = ++_globalSent;
+                if (pending is not null)
+                {
+                    _globalReplies.Add(position, pending);
+                }
+            }
 
             try
             {
-                while (true)
-                {
-                    // Fast path: TCS already completed (a previous pump cycle
-                    // routed our reply). Bail out.
-                    if (tcs.Task.IsCompleted)
-                    {
-                        break;
-                    }
-
-                    // Try to become the active pumper (non-blocking — if
-                    // another channel op already holds the pump lock, fall
-                    // through to await our TCS; they will route the reply).
-                    if (await _pumpLock.WaitAsync(0, cancellationToken).ConfigureAwait(false))
-                    {
-                        try
-                        {
-                            await PumpOneBatchAsync(s_routableTypes, cancellationToken)
-                                .ConfigureAwait(false);
-                        }
-                        finally
-                        {
-                            _pumpLock.Release();
-                            SignalAllWaiters();
-                        }
-
-                        // Loop back: re-check TCS — RouteRoutableAsync may
-                        // have completed it during the pump cycle.
-                        continue;
-                    }
-
-                    // Another task is the pumper. Await our TCS — its
-                    // RouteRoutableAsync will complete it when 81/82 arrives.
-                    // Cancellation: cancel the TCS so the pump sees a cleared
-                    // slot and doesn't deliver a stale reply to the next caller.
-                    // Only register when the token can actually fire; the
-                    // default/non-cancellable case skips the closure and
-                    // registration allocation entirely.
-                    using CancellationTokenRegistration registration = cancellationToken.CanBeCanceled
-                        ? cancellationToken.Register(static (state, token) => ((TaskCompletionSource<RawPacket>)state!).TrySetCanceled(token), tcs)
-                        : default;
-                    await tcs.Task.ConfigureAwait(false);
-                    // Loop back: TCS is now completed; the top-of-loop check
-                    // breaks out cleanly.
-                }
-
-                RawPacket reply = await tcs.Task.ConfigureAwait(false);
-
-                // 82 → RequestDenied. 81 → success (return the packet body so
-                // callers can parse type-specific data like the bound port).
-                if (reply.Type == PacketType.RequestFailure)
-                {
-                    throw new SshException(SshErrorCode.RequestDenied,
-                        $"Global request '{name}' denied by the server.");
-                }
-
-                return reply;
+                await _writer.WriteGlobalRequestPacketAsync(name, true, extraLength, state, writeExtra, cancellationToken)
+                    .ConfigureAwait(false);
             }
-            finally
+            catch
             {
-                // Clear the slot so a late reply (after our own cancellation
-                // or timeout) doesn't leak into the next caller. The pump's
-                // TrySetResult is a no-op on a cleared reference.
-                _globalReplyTcs = null;
+                // No later global send can have reserved a position. Undo a
+                // pre-send failure. If delivery was uncertain the writer is
+                // terminal, so no later request can use this position.
+                lock (_globalReplies)
+                {
+                    _globalReplies.Remove(position);
+                    if (_globalReceived < position)
+                    {
+                        _globalSent--;
+                    }
+                }
+                throw;
             }
         }
         finally
         {
-            _globalReplyLock.Release();
+            _globalSendLock.Release();
         }
+
+        if (pending is null)
+        {
+            return default;
+        }
+
+        try
+        {
+            Task<RawPacket> task = pending.Completion.Task;
+            await WaitForResponseAsync(SessionSignal, task, static t => t.IsCompleted, cancellationToken)
+                .ConfigureAwait(false);
+            RawPacket reply = await task.ConfigureAwait(false);
+            if (reply.Type == PacketType.RequestFailure)
+            {
+                reply.Dispose();
+                throw new SshException(SshErrorCode.RequestDenied, $"Global request '{name}' denied by the server.");
+            }
+            return reply;
+        }
+        finally
+        {
+            // Cancellation abandons the waiter, never the wire position.
+            lock (_globalReplies)
+            {
+                _globalReplies.Remove(position);
+            }
+        }
+    }
+
+    private void RouteGlobalReply(RawPacket packet)
+    {
+        lock (_globalReplies)
+        {
+            if (_globalReceived == _globalSent)
+            {
+                packet.Dispose();
+                return;
+            }
+
+            // Even a keepalive or an abandoned send owns one reply.
+            _globalReceived++;
+            if (!_globalReplies.Remove(_globalReceived, out GlobalReply? pending))
+            {
+                packet.Dispose();
+                return;
+            }
+
+            try
+            {
+                // A successful forward must be visible before the next packet
+                // in this batch can open a channel for it.
+                if (packet.Type == PacketType.RequestSuccess)
+                {
+                    pending.OnSuccess?.Invoke(packet);
+                }
+                pending.Completion.SetResult(packet);
+            }
+            catch (Exception ex)
+            {
+                packet.Dispose();
+                pending.Completion.SetException(ex);
+            }
+        }
+        SignalWaiters(SessionSignal);
     }
 
     /// <summary>
@@ -578,30 +571,32 @@ internal sealed class ChannelRouter : IDisposable
         // routes correctly (parity with client-side open).
         Register(channel);
 
-        // packet.c:210-216 — CHANNEL_OPEN_CONFIRMATION:
-        // [91][u32 recip=peer's sender][u32 sender=our new localId][u32 window][u32 packet]
+        bool published = false;
         try
         {
             await _writer.WriteChannelOpenConfirmationAsync(senderChannel, localId,
                 ChannelConstants.WindowDefault, ChannelConstants.PacketDefault, cancellationToken)
                 .ConfigureAwait(false);
-        }
-        catch (SshException)
-        {
-            // Send failed — unregister and drop. Parity packet.c:226-231.
-            Unregister(channel);
-            return;
-        }
 
-        // packet.c:233-238 — enqueue on the listener. Under the pump-lock
-        // serialization the pre-check above is race-free, so this cannot fail;
-        // the defensive fallback (no inline dispose — that would deadlock the
-        // pump; see above) just unregisters the channel. The peer keeps the
-        // confirmed channel for a packet or two, then sees it vanish — an
-        // unreachable corner.
-        if (!listener.TryEnqueueAccept(channel))
+            published = listener.TryEnqueueAccept(channel);
+            if (published)
+            {
+                SignalWaiters(SessionSignal);
+            }
+            else
+            {
+                // Disposal won during confirmation. The peer now knows the
+                // channel, so send CLOSE, but never wait for its reply here.
+                await _writer.WriteChannelControlPacketAsync(PacketType.ChannelClose, senderChannel,
+                    CancellationToken.None).ConfigureAwait(false);
+            }
+        }
+        finally
         {
-            Unregister(channel);
+            if (!published)
+            {
+                Unregister(channel);
+            }
         }
     }
 
@@ -696,7 +691,8 @@ internal sealed class ChannelRouter : IDisposable
         lock (_registryLock)
         {
             _byLocalId.Remove(channel.LocalId);
-            _pendingReplies.TryRemove(channel.LocalId, out pending);
+            _pendingReplies.Remove(channel.LocalId, out pending);
+            _abandonedRequests.Remove(channel.LocalId);
         }
 
         pending.Dispose();
@@ -774,10 +770,26 @@ internal sealed class ChannelRouter : IDisposable
     /// it is waiting for. The channel is passed explicitly so callers can use
     /// cached static callbacks — see remarks.</param>
     /// <param name="cancellationToken">Cooperative cancellation.</param>
-    internal async Task<bool> WaitForStateChangeAsync(
+    internal Task<bool> WaitForStateChangeAsync(
         SshChannel channel, Func<SshChannel, bool>? canProceed, CancellationToken cancellationToken)
+        => WaitForProgressAsync(channel.LocalId, channel, canProceed, timedRead: true, cancellationToken);
+
+    internal Task<bool> WaitForDataAsync(
+        SshChannel channel, Func<SshChannel, bool> canProceed, CancellationToken cancellationToken)
+        => WaitForProgressAsync(channel.LocalId, channel, canProceed, timedRead: false, cancellationToken);
+
+    internal Task<bool> WaitForAcceptAsync(SshListener listener, CancellationToken waitToken, CancellationToken cancellationToken)
+        // Listener disposal interrupts the idle read. Once a packet is read,
+        // finish its dispatch even if the listener closes during confirmation.
+        => WaitForProgressAsync(SessionSignal, listener, static l => l.IsDisposed || l.QueuedCount != 0,
+            timedRead: false, waitToken, dispatchToken: cancellationToken);
+
+    private async Task<bool> WaitForProgressAsync<TState>(
+        long signalId, TState state, Func<TState, bool>? canProceed, bool timedRead, CancellationToken cancellationToken,
+        CancellationToken? dispatchToken = null)
     {
-        if (canProceed is not null && canProceed(channel))
+        _stopping.Token.ThrowIfCancellationRequested();
+        if (canProceed is not null && canProceed(state))
         {
             return true;
         }
@@ -791,9 +803,9 @@ internal sealed class ChannelRouter : IDisposable
             bool acquired = await _pumpLock.WaitAsync(0, cancellationToken).ConfigureAwait(false);
             if (!acquired)
             {
-                tcs = RegisterWaiter(channel.LocalId);
+                tcs = RegisterWaiter(signalId);
                 // State may have arrived before registration, losing its signal.
-                if (canProceed is not null && canProceed(channel))
+                if (canProceed is not null && canProceed(state))
                 {
                     return true;
                 }
@@ -807,15 +819,15 @@ internal sealed class ChannelRouter : IDisposable
                 {
                     if (tcs is not null)
                     {
-                        RemoveWaiter(channel.LocalId, tcs);
+                        RemoveWaiter(signalId, tcs);
                         tcs = null;
                     }
 
                     // State may also have arrived while acquiring the lock.
                     // Re-check before pumping an otherwise empty pipe.
-                    if (canProceed is null || !canProceed(channel))
+                    if (canProceed is null || !canProceed(state))
                     {
-                        await PumpOneBatchAsync(s_routableTypes, cancellationToken).ConfigureAwait(false);
+                        await PumpOneBatchAsync(timedRead, cancellationToken, dispatchToken ?? cancellationToken).ConfigureAwait(false);
                     }
 
                     return true;
@@ -839,8 +851,40 @@ internal sealed class ChannelRouter : IDisposable
         {
             if (tcs is not null)
             {
-                RemoveWaiter(channel.LocalId, tcs);
+                RemoveWaiter(signalId, tcs);
             }
+        }
+    }
+
+    // Deadlines belong to the request, even when an idle read on another
+    // channel owns the pipe. A handoff or unrelated packet cannot restart it.
+    private async Task WaitForResponseAsync<TState>(
+        long signalId, TState state, Func<TState, bool> ready, CancellationToken cancellationToken)
+    {
+        if (ready(state))
+        {
+            return;
+        }
+
+        TimeSpan timeout = _queue.ReadTimeout;
+        using CancellationTokenSource? deadline = timeout > TimeSpan.Zero ? new CancellationTokenSource(timeout, _queue.TimeProvider) : null;
+        using CancellationTokenSource? linked = deadline is not null && cancellationToken.CanBeCanceled
+            ? CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, deadline.Token) : null;
+        CancellationToken token = linked?.Token ?? deadline?.Token ?? cancellationToken;
+        try
+        {
+            while (!ready(state))
+            {
+                await WaitForProgressAsync(signalId, state, ready, timedRead: false, token).ConfigureAwait(false);
+            }
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw new OperationCanceledException(cancellationToken);
+        }
+        catch (OperationCanceledException) when (deadline?.IsCancellationRequested == true)
+        {
+            throw new SshException(SshErrorCode.Timeout, $"Timeout waiting for SSH packet ({timeout.TotalSeconds:0}s)");
         }
     }
 
@@ -891,128 +935,66 @@ internal sealed class ChannelRouter : IDisposable
     private async Task<RawPacket> WaitForReplySlowAsync(
         SshChannel channel, int[] replyTypes, CancellationToken cancellationToken)
     {
-        while (true)
+        await WaitForResponseAsync(channel.LocalId, (Router: this, Channel: channel, Types: replyTypes),
+            static s => s.Channel.RemoteClose || s.Router.HasMatchingReply(s.Channel.LocalId, s.Types),
+            cancellationToken).ConfigureAwait(false);
+
+        // A reply routed before CLOSE still belongs to this request.
+        if (TryTakeMatchingReply(channel.LocalId, replyTypes, out RawPacket reply))
         {
-            if (TryTakeMatchingReply(channel.LocalId, replyTypes, out RawPacket pending))
-            {
-                return pending;
-            }
-
-            TaskCompletionSource<bool>? tcs = null;
-            try
-            {
-                bool acquired = await _pumpLock.WaitAsync(0, cancellationToken).ConfigureAwait(false);
-                if (!acquired)
-                {
-                    // Register before retrying the lock, then re-check the
-                    // reply in case its signal preceded registration.
-                    tcs = RegisterWaiter(channel.LocalId);
-                    if (HasMatchingReply(channel.LocalId, replyTypes))
-                    {
-                        continue;
-                    }
-
-                    acquired = await _pumpLock.WaitAsync(0, cancellationToken).ConfigureAwait(false);
-                }
-
-                if (acquired)
-                {
-                    try
-                    {
-                        if (tcs is not null)
-                        {
-                            RemoveWaiter(channel.LocalId, tcs);
-                            tcs = null;
-                        }
-
-                        // Lost-wakeup rescue #2: the reply may have arrived
-                        // while we were acquiring the lock — re-check before
-                        // pumping (an empty pipe would park us holding it).
-                        if (!HasMatchingReply(channel.LocalId, replyTypes))
-                        {
-                            int[] combined = CombineTypes(replyTypes);
-                            await PumpOneBatchAsync(combined, cancellationToken).ConfigureAwait(false);
-                        }
-                    }
-                    finally
-                    {
-                        _pumpLock.Release();
-                        SignalAllWaiters();
-                    }
-
-                    // Loop back: re-check slot — our reply may have been routed
-                    // by the pump above. If not, we re-register and either pump
-                    // again or await our signal.
-                    continue;
-                }
-
-                // Someone else is the pumper. Await our signal — which was
-                // registered BEFORE the lock retry, so we cannot miss it.
-                // Only register when the token can actually fire; the
-                // default/non-cancellable case skips the closure and
-                // registration allocation entirely.
-                using CancellationTokenRegistration registration = cancellationToken.CanBeCanceled
-                    ? cancellationToken.Register(static (state, token) => ((TaskCompletionSource<bool>)state!).TrySetCanceled(token), tcs)
-                    : default;
-                await tcs!.Task.ConfigureAwait(false);
-                // Loop back: re-check slot. The reply should be in the slot now
-                // (or close to it — loop again if not).
-            }
-            finally
-            {
-                if (tcs is not null)
-                {
-                    RemoveWaiter(channel.LocalId, tcs);
-                }
-            }
+            return reply;
         }
+
+        throw new SshException(SshErrorCode.ChannelClosed, "The peer closed the channel before replying.");
     }
 
     private bool TryTakeMatchingReply(uint localId, int[] replyTypes, out RawPacket reply)
     {
-        while (_pendingReplies.TryRemove(localId, out reply))
+        lock (_registryLock)
         {
-            if (Array.IndexOf(replyTypes, reply.Type) >= 0)
+            if (_pendingReplies.TryGetValue(localId, out reply) && replyTypes.Contains(reply.Type))
             {
+                _pendingReplies.Remove(localId);
                 return true;
             }
 
-            // Never overwrite a newer reply routed between removal and re-stash.
-            // If another pumper won the slot, retry and consume its reply instead.
-            if (_pendingReplies.TryAdd(localId, reply))
-            {
-                break;
-            }
+            reply = default;
+            return false;
         }
-
-        reply = default;
-        return false;
     }
 
-    /// <summary>
-    /// Tries to take a pending reply for <paramref name="localId"/> without
-    /// blocking. Used by <see cref="SshChannel.SendChannelRequestAsync"/> to
-    /// check for an already-arrived reply before awaiting (rare but possible
-    /// after a cooperative signal where another pumper routed our reply).
-    /// </summary>
     internal bool TryTakePendingReply(uint localId, out RawPacket reply)
     {
-        return _pendingReplies.TryRemove(localId, out reply);
+        lock (_registryLock)
+        {
+            return _pendingReplies.Remove(localId, out reply);
+        }
     }
 
-    // ── Cooperative-pumper helpers ────────────────────────────────────────
-
-    /// <summary>
-    /// True when <see cref="_pendingReplies"/> holds a reply for
-    /// <paramref name="localId"/> whose type is one of
-    /// <paramref name="replyTypes"/> — the waiter-side predicate for the
-    /// lost-wakeup rescues in <see cref="WaitForReplyAsync"/>. Type-matched so
-    /// a stashed wrong-type reply does not satisfy it (which would busy-spin).
-    /// </summary>
     private bool HasMatchingReply(uint localId, int[] replyTypes)
     {
-        return _pendingReplies.TryGetValue(localId, out RawPacket pending)
-            && Array.IndexOf(replyTypes, pending.Type) >= 0;
+        lock (_registryLock)
+        {
+            return _pendingReplies.TryGetValue(localId, out RawPacket pending) && replyTypes.Contains(pending.Type);
+        }
+    }
+
+    internal void AbandonChannelRequest(SshChannel channel)
+    {
+        // Serialize with RouteReply: either discard the already routed reply,
+        // or reserve exactly one position for the eventual response.
+        lock (_registryLock)
+        {
+            uint id = channel.LocalId;
+            if (_pendingReplies.Remove(id, out RawPacket pending))
+            {
+                pending.Dispose();
+            }
+            else if (!channel.RemoteClose && _byLocalId.ContainsKey(id))
+            {
+                _abandonedRequests[id] = _abandonedRequests.GetValueOrDefault(id) + 1;
+            }
+        }
     }
 
     /// <summary>
@@ -1025,7 +1007,7 @@ internal sealed class ChannelRouter : IDisposable
     /// so the signaling thread (the active pumper) is not hijacked by the
     /// awaiting channel's continuation.
     /// </remarks>
-    private TaskCompletionSource<bool> RegisterWaiter(uint localId)
+    private TaskCompletionSource<bool> RegisterWaiter(long localId)
     {
         var tcs = new TaskCompletionSource<bool>(
             TaskCreationOptions.RunContinuationsAsynchronously);
@@ -1049,7 +1031,7 @@ internal sealed class ChannelRouter : IDisposable
     /// drain-and-rebuild — so a concurrent <see cref="SignalChannel"/> can
     /// never observe the set without a waiter that is still parked.
     /// </remarks>
-    private void RemoveWaiter(uint localId, TaskCompletionSource<bool> tcs)
+    private void RemoveWaiter(long localId, TaskCompletionSource<bool> tcs)
     {
         if (!_signals.TryGetValue(localId, out List<TaskCompletionSource<bool>>? bag))
         {
@@ -1067,8 +1049,8 @@ internal sealed class ChannelRouter : IDisposable
     /// immediately-available packets. Called by the cooperative entry points
     /// (<see cref="WaitForStateChangeAsync"/> / <see cref="WaitForReplyAsync"/>)
     /// when they acquire <see cref="_pumpLock"/>. Performs the rekey
-    /// auto-trigger check first, then reads one packet (filtering by
-    /// <paramref name="types"/>), routes it, then drains any additional
+    /// auto-trigger check first, then reads and routes one connection
+    /// packet and drains any additional
     /// immediately-buffered packets so multi-packet batches all get routed in
     /// this pump cycle (preventing non-pumping waiters from starving).
     /// </summary>
@@ -1078,12 +1060,27 @@ internal sealed class ChannelRouter : IDisposable
     /// queue's <see cref="PacketQueue.WaitForTypesAsync"/>; only routable
     /// packets (channel-async + reply types) reach here.
     /// </remarks>
-    private async Task PumpOneBatchAsync(int[] types, CancellationToken cancellationToken)
+    private async Task PumpOneBatchAsync(bool timedRead, CancellationToken waitToken, CancellationToken cancellationToken)
     {
-        await MaybeRekeyAsync(cancellationToken).ConfigureAwait(false);
+        CancellationToken stopping = _stopping.Token;
+        stopping.ThrowIfCancellationRequested();
 
-        RawPacket pkt = await _queue.WaitForTypesAsync(types, cancellationToken)
-            .ConfigureAwait(false);
+        // Only the active reader needs a session-lifetime token. Cancel the
+        // outstanding read without completing or canceling the caller's pipe.
+        using CancellationTokenSource? linked = waitToken.CanBeCanceled
+            ? CancellationTokenSource.CreateLinkedTokenSource(waitToken, stopping) : null;
+        RawPacket pkt;
+        try
+        {
+            CancellationToken readToken = linked?.Token ?? stopping;
+            await MaybeRekeyAsync(readToken).ConfigureAwait(false);
+            pkt = await _queue.WaitForTypesCoreAsync(s_routableTypes,
+                timedRead ? _queue.ReadTimeout : TimeSpan.Zero, readToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (waitToken.IsCancellationRequested)
+        {
+            throw new OperationCanceledException(waitToken);
+        }
 
         await RouteRoutableAsync(pkt, cancellationToken).ConfigureAwait(false);
 
@@ -1106,7 +1103,9 @@ internal sealed class ChannelRouter : IDisposable
     /// the channel's next wait will check its own state and either proceed or
     /// register a fresh TCS).
     /// </summary>
-    internal void SignalChannel(uint localId)
+    internal void SignalChannel(uint localId) => SignalWaiters(localId);
+
+    private void SignalWaiters(long localId)
     {
         if (_signals.TryGetValue(localId, out List<TaskCompletionSource<bool>>? bag))
         {
@@ -1134,13 +1133,8 @@ internal sealed class ChannelRouter : IDisposable
     /// Sends the failure via
     /// <see cref="_writer"/>; the write uses the writer's own lock so no
     /// deadlock with <see cref="_pumpLock"/>.</item>
-    /// <item><b>Global-request reply</b> (81/82): complete the session-level
-    /// <see cref="_globalReplyTcs"/> so the outstanding
-    /// <see cref="SendGlobalRequestAsync"/> caller wakes. The caller
-    /// distinguishes success vs failure by inspecting the returned
-    /// <see cref="RawPacket.Type"/>. If no caller is waiting (a late reply to
-    /// a previously-canceled/timed-out request, or an unsolicited reply), the
-    /// packet is dropped.</item>
+    /// <item><b>Global-request reply</b> (81/82): advance the reply sequence
+    /// and complete the corresponding request if its caller is waiting.</item>
     /// <item><b>Channel reply</b> (91/92/99/100): validate the recipient and
     /// store it in the per-channel <see cref="_pendingReplies"/> slot. Replies
     /// with a truncated payload or an unregistered recipient are dropped;
@@ -1189,12 +1183,7 @@ internal sealed class ChannelRouter : IDisposable
 
         if (pkt.Type is PacketType.RequestSuccess or PacketType.RequestFailure)
         {
-            // Outbound GLOBAL_REQUEST reply (81/82). Hand it to the
-            // outstanding SendGlobalRequestAsync waiter (if any). No channel
-            // id at offset 1 — these are session-scoped replies. TrySetResult
-            // is thread-safe; a null TCS means no one is waiting (unsolicited
-            // or late reply) and the packet is dropped.
-            _globalReplyTcs?.TrySetResult(pkt);
+            RouteGlobalReply(pkt);
             return;
         }
 
@@ -1240,7 +1229,7 @@ internal sealed class ChannelRouter : IDisposable
     {
         while (true)
         {
-            RawPacket pkt = await _queue.TryTakeAvailableAsync(cancellationToken)
+            RawPacket pkt = await _queue.TryTakeAvailableAsync(cancellationToken, s_routableTypes)
                 .ConfigureAwait(false);
             if (!pkt.HasPacket)
             {
@@ -1252,15 +1241,8 @@ internal sealed class ChannelRouter : IDisposable
     }
 
     /// <summary>
-    /// Signals ALL registered waiters across all channels. Called after the
-    /// active pumper releases <see cref="_pumpLock"/>. Each woken channel
-    /// re-checks its own state:
-    /// <list type="bullet">
-    /// <item>If state changed (data buffered / EOF / reply arrived), it
-    /// completes its <see cref="WaitForStateChangeAsync"/> or
-    /// <see cref="WaitForReplyAsync"/> call normally.</item>
-    /// <item>If not, it loops back and tries to become the next pumper.</item>
-    /// </list>
+    /// Signals channel and session waiters when the active reader releases
+    /// <see cref="_pumpLock"/>. Each caller checks its condition again.
     /// This is essential for correctness when the active pumper exits due to
     /// cancellation — without it, cancelled pumpers strand other waiters who
     /// would otherwise take over the pump. The cost is some spurious wakeups
@@ -1269,12 +1251,10 @@ internal sealed class ChannelRouter : IDisposable
     /// </summary>
     private void SignalAllWaiters()
     {
-        // Snapshot the values to avoid mutation-during-enumeration issues
-        // (channels may re-await and re-register from their continuation).
         // Each bag is completed under its own lock (see
         // SignalChannel) so a concurrent register/remove cannot make the
         // enumeration skip a still-parked waiter.
-        foreach (KeyValuePair<uint, List<TaskCompletionSource<bool>>> entry in _signals)
+        foreach (KeyValuePair<long, List<TaskCompletionSource<bool>>> entry in _signals)
         {
             lock (entry.Value)
             {
@@ -1308,57 +1288,48 @@ internal sealed class ChannelRouter : IDisposable
     /// </summary>
     private void RouteReply(RawPacket pkt)
     {
-        RawPacket replaced = default;
-        uint recipient = 0;
-        bool stored = false;
-
-        lock (_registryLock)
-        {
-            if (!_disposed && pkt.Payload.Length >= 5)
-            {
-                recipient = BinaryPrimitives.ReadUInt32BigEndian(pkt.Payload.Span.Slice(1, 4));
-                if (_byLocalId.ContainsKey(recipient)
-                    && (_pendingReplies.ContainsKey(recipient)
-                        || _pendingReplies.Count < MaxPendingReplies))
-                {
-                    replaced = StorePendingReply(recipient, pkt);
-                    stored = true;
-                }
-            }
-        }
-
-        if (!stored)
+        if (pkt.Payload.Length < 5)
         {
             pkt.Dispose();
             return;
         }
 
+        uint recipient = BinaryPrimitives.ReadUInt32BigEndian(pkt.Payload.Span.Slice(1));
+        RawPacket replaced;
+        lock (_registryLock)
+        {
+            if (!_byLocalId.TryGetValue(recipient, out SshChannel? channel) || channel.RemoteClose)
+            {
+                pkt.Dispose();
+                return;
+            }
+
+            if (pkt.Type is PacketType.ChannelSuccess or PacketType.ChannelFailure
+                && _abandonedRequests.Remove(recipient, out long abandoned))
+            {
+                if (abandoned > 1)
+                {
+                    _abandonedRequests[recipient] = abandoned - 1;
+                }
+                pkt.Dispose();
+                return;
+            }
+
+            if (!_pendingReplies.Remove(recipient, out replaced) && _pendingReplies.Count >= MaxPendingReplies)
+            {
+                pkt.Dispose();
+                return;
+            }
+
+            if (pkt.Type == PacketType.ChannelOpenConfirmation)
+            {
+                channel.DeliverOpenConfirmation(pkt.Payload);
+            }
+            _pendingReplies.Add(recipient, pkt);
+        }
+
         replaced.Dispose();
         SignalChannel(recipient);
-    }
-
-    /// <summary>
-    /// Adds or replaces the pending reply for <paramref name="recipient"/>.
-    /// Returns the replaced packet, if any, so the caller can dispose it after
-    /// releasing the registry lock. A concurrent waiter may remove or re-stash
-    /// a wrong-type reply, hence the retry loop.
-    /// </summary>
-    private RawPacket StorePendingReply(uint recipient, RawPacket pkt)
-    {
-        while (true)
-        {
-            if (_pendingReplies.TryGetValue(recipient, out RawPacket existing))
-            {
-                if (_pendingReplies.TryUpdate(recipient, pkt, existing))
-                {
-                    return existing;
-                }
-            }
-            else if (_pendingReplies.TryAdd(recipient, pkt))
-            {
-                return default;
-            }
-        }
     }
 
     // ── The pump (legacy entry points — now pump-lock-guarded) ──
@@ -1488,7 +1459,7 @@ internal sealed class ChannelRouter : IDisposable
         await _pumpLock.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            await PumpOneBatchAsync(s_routableTypes, cancellationToken).ConfigureAwait(false);
+            await PumpOneBatchAsync(timedRead: true, cancellationToken, cancellationToken).ConfigureAwait(false);
         }
         finally
         {
@@ -1775,21 +1746,27 @@ internal sealed class ChannelRouter : IDisposable
     // ── IDisposable ─────────────────────────────────────
 
     /// <summary>
-    /// Disposes the cooperative-pumper lock. The router's lifetime is owned by
-    /// <see cref="SshSession"/>; <see cref="SshSession.DisposeAsync"/> calls
-    /// this after disposing the writer + reader.
+    /// Stop new reads and global sends. Let in-flight confirmations and
+    /// flushes finish before DISCONNECT, then return the caller's transport.
+    /// Queued senders must leave the gate before the router disposes it.
     /// </summary>
-    /// <remarks>
-    /// <b>Cancels outstanding waiters first.</b> Disposing
-    /// <see cref="_pumpLock"/> directly while waiters are queued in
-    /// <see cref="_signals"/> would throw <see cref="ObjectDisposedException"/>
-    /// to those waiters' <see cref="TaskCompletionSource{TResult}.Task"/> calls
-    /// (or worse, strand them). The fix cancels every registered waiter first
-    /// so they throw a clean <see cref="OperationCanceledException"/> that the
-    /// channel ops can translate to disposal handling, THEN disposes the lock.
-    /// Safe to call multiple times (<see cref="SemaphoreSlim.Dispose()"/> is
-    /// idempotent).
-    /// </remarks>
+    internal async ValueTask StopAsync()
+    {
+        if (_disposed)
+        {
+            return;
+        }
+        await _stopping.CancelAsync().ConfigureAwait(false);
+        await _pumpLock.WaitAsync(CancellationToken.None).ConfigureAwait(false);
+        _pumpLock.Release();
+        await _globalSendLock.WaitAsync(CancellationToken.None).ConfigureAwait(false);
+        _globalSendLock.Release();
+    }
+
+    /// <summary>
+    /// Release buffered packets and wake parked waiters. The session stops
+    /// the active reader first, then disposes the router and its queue.
+    /// </summary>
     public void Dispose()
     {
         SshChannel[] channels;
@@ -1802,24 +1779,22 @@ internal sealed class ChannelRouter : IDisposable
             _disposed = true;
             channels = _byLocalId.Values.ToArray();
             _byLocalId.Clear();
+            _abandonedRequests.Clear();
+            foreach (RawPacket pending in _pendingReplies.Values)
+            {
+                pending.Dispose();
+            }
+            _pendingReplies.Clear();
         }
         foreach (SshChannel channel in channels)
         {
             channel.ReleaseInboundBuffers();
         }
 
-        foreach (uint localId in _pendingReplies.Keys)
-        {
-            if (_pendingReplies.TryRemove(localId, out RawPacket pending))
-            {
-                pending.Dispose();
-            }
-        }
-
         _queue.Dispose();
         // Cancel every registered waiter so in-flight awaits throw a clean
         // OCE rather than an ObjectDisposedException on the disposed semaphore.
-        foreach (KeyValuePair<uint, List<TaskCompletionSource<bool>>> entry in _signals)
+        foreach (KeyValuePair<long, List<TaskCompletionSource<bool>>> entry in _signals)
         {
             lock (entry.Value)
             {
@@ -1832,13 +1807,16 @@ internal sealed class ChannelRouter : IDisposable
 
         _signals.Clear();
 
+        _stopping.Dispose();
         _pumpLock.Dispose();
-        _globalReplyLock.Dispose();
-
-        // Cancel any outstanding global-request waiter so its
-        // SendGlobalRequestAsync call throws a clean OCE instead of hanging
-        // on a TCS that can never be completed (the pump is gone).
-        _globalReplyTcs?.TrySetCanceled();
-        _globalReplyTcs = null;
+        _globalSendLock.Dispose();
+        lock (_globalReplies)
+        {
+            foreach (GlobalReply pending in _globalReplies.Values)
+            {
+                pending.Completion.TrySetCanceled();
+            }
+            _globalReplies.Clear();
+        }
     }
 }

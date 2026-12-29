@@ -43,6 +43,11 @@ public static class SshUserAuth
     /// <summary>The SSH-2 service name for all auth methods.</summary>
     private const string ServiceConnection = "ssh-connection";
 
+    // All methods can receive banners before any response. Type 60 is
+    // method-specific (PK_OK, PASSWD_CHANGEREQ or INFO_REQUEST).
+    private static readonly int[] s_authReplies = [PacketType.UserauthSuccess, PacketType.UserauthFailure, PacketType.UserauthBanner];
+    private static readonly int[] s_challengeReplies = [.. s_authReplies, PacketType.UserauthPkOk];
+
     // ════════════════════════════════════════════════════════════════════════
     // Method discovery: "none" probe → FAILURE carries can-continue methods.
     // ════════════════════════════════════════════════════════════════════════
@@ -70,8 +75,7 @@ public static class SshUserAuth
         await session.Writer!.WritePacketAsync(PacketType.UserauthRequest, payload, cancellationToken)
             .ConfigureAwait(false);
 
-        int[] replyCodes = [PacketType.UserauthSuccess, PacketType.UserauthFailure, PacketType.UserauthBanner];
-        RawPacket resp = await WaitForAuthResponseAsync(session, replyCodes, cancellationToken)
+        RawPacket resp = await WaitForAuthResponseAsync(session, cancellationToken)
             .ConfigureAwait(false);
 
         if (resp.Type == PacketType.UserauthSuccess)
@@ -120,16 +124,11 @@ public static class SshUserAuth
         await session.Writer!.WritePacketAsync(PacketType.UserauthRequest, payload, cancellationToken)
             .ConfigureAwait(false);
 
-        int[] replyCodes =
-        [
-            PacketType.UserauthSuccess, PacketType.UserauthFailure, PacketType.UserauthPasswdChangereq,
-        ];
-
         bool changeRequestSent = false;
 
         while (true)
         {
-            RawPacket resp = await WaitForAuthResponseAsync(session, replyCodes, cancellationToken)
+            RawPacket resp = await WaitForAuthResponseAsync(session, cancellationToken, allowChallenge: true)
                 .ConfigureAwait(false);
 
             if (resp.Type == PacketType.UserauthSuccess)
@@ -326,11 +325,7 @@ public static class SshUserAuth
         await session.Writer!.WritePacketAsync(PacketType.UserauthRequest, probe, cancellationToken)
             .ConfigureAwait(false);
 
-        int[] probeReplies =
-        [
-            PacketType.UserauthSuccess, PacketType.UserauthFailure, PacketType.UserauthPkOk,
-        ];
-        RawPacket probeResp = await WaitForAuthResponseAsync(session, probeReplies, cancellationToken)
+        RawPacket probeResp = await WaitForAuthResponseAsync(session, cancellationToken, allowChallenge: true)
             .ConfigureAwait(false);
 
         if (probeResp.Type == PacketType.UserauthSuccess)
@@ -364,7 +359,9 @@ public static class SshUserAuth
         {
             sigBlob = await signAsync(signedData, algoName, cancellationToken).ConfigureAwait(false);
         }
-        catch (SshException ex) when (ex.ErrorCode == SshErrorCode.AlgoUnsupported && algoName != "ssh-rsa")
+        catch (SshException ex) when (ex.ErrorCode == SshErrorCode.AlgoUnsupported
+            && algoName is "rsa-sha2-512" or "rsa-sha2-256"
+            && IsRsaBlob(publicKeyBlob))
         {
             // Parity userauth.c:1754-1764: on the FIRST attempt, a signer that
             // rejects the upgraded (rsa-sha2-*) algorithm triggers one retry —
@@ -393,8 +390,7 @@ public static class SshUserAuth
         await session.Writer.WritePacketAsync(PacketType.UserauthRequest, finalPayload, cancellationToken)
             .ConfigureAwait(false);
 
-        int[] finalReplies = [PacketType.UserauthSuccess, PacketType.UserauthFailure];
-        RawPacket finalResp = await WaitForAuthResponseAsync(session, finalReplies, cancellationToken)
+        RawPacket finalResp = await WaitForAuthResponseAsync(session, cancellationToken)
             .ConfigureAwait(false);
 
         if (finalResp.Type == PacketType.UserauthSuccess)
@@ -455,14 +451,9 @@ public static class SshUserAuth
         await session.Writer!.WritePacketAsync(PacketType.UserauthRequest, payload, cancellationToken)
             .ConfigureAwait(false);
 
-        int[] replyCodes =
-        [
-            PacketType.UserauthSuccess, PacketType.UserauthFailure, PacketType.UserauthInfoRequest,
-        ];
-
         while (true)
         {
-            RawPacket resp = await WaitForAuthResponseAsync(session, replyCodes, cancellationToken)
+            RawPacket resp = await WaitForAuthResponseAsync(session, cancellationToken, allowChallenge: true)
                 .ConfigureAwait(false);
 
             if (resp.Type == PacketType.UserauthSuccess)
@@ -618,8 +609,7 @@ public static class SshUserAuth
         await session.Writer!.WritePacketAsync(PacketType.UserauthRequest, finalPayload, cancellationToken)
             .ConfigureAwait(false);
 
-        int[] replyCodes = [PacketType.UserauthSuccess, PacketType.UserauthFailure];
-        RawPacket resp = await WaitForAuthResponseAsync(session, replyCodes, cancellationToken)
+        RawPacket resp = await WaitForAuthResponseAsync(session, cancellationToken)
             .ConfigureAwait(false);
 
         if (resp.Type == PacketType.UserauthSuccess)
@@ -664,7 +654,7 @@ public static class SshUserAuth
         // guard every other public SshSession member uses. The C has no dispose.
         ObjectDisposedException.ThrowIf(session.IsDisposed, session);
 
-        if (session.Writer is null || session.Queue is null)
+        if (!session.HandshakeCompleted || session.Writer is null || session.Queue is null)
         {
             throw new InvalidOperationException(
                 "SshSession must complete HandshakeAsync before calling auth methods.");
@@ -676,15 +666,23 @@ public static class SshUserAuth
         }
     }
 
+    private static bool IsRsaBlob(ReadOnlySpan<byte> blob)
+    {
+        ReadOnlySpan<byte> name = "ssh-rsa"u8;
+        return blob.Length >= 4 + name.Length && BinaryPrimitives.ReadUInt32BigEndian(blob) == name.Length
+            && blob.Slice(4, name.Length).SequenceEqual(name);
+    }
+
     /// <summary>
-    /// Waits for one of <paramref name="replyCodes"/>, capturing any
+    /// Waits for a final response or an allowed challenge, capturing any
     /// <c>SSH_MSG_USERAUTH_BANNER</c> (type 53) into
     /// <see cref="SshSession.UserAuthBanner"/> and re-waiting. Mirrors
     /// <c>userauth_list</c>'s inline banner handling (<c>userauth.c:141-190</c>).
     /// </summary>
     private static async Task<RawPacket> WaitForAuthResponseAsync(
-        SshSession session, int[] replyCodes, CancellationToken cancellationToken)
+        SshSession session, CancellationToken cancellationToken, bool allowChallenge = false)
     {
+        int[] replyCodes = allowChallenge ? s_challengeReplies : s_authReplies;
         while (true)
         {
             RawPacket pkt = await session.Queue!.WaitForTypesAsync(replyCodes, cancellationToken)

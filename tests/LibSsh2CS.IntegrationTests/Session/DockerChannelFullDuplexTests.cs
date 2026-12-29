@@ -142,6 +142,55 @@ public sealed class DockerChannelFullDuplexTests : IDisposable
         Assert.Equal(0, await channel.GetExitStatusAsync(ct));
     }
 
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task ConcurrentEofWait_FinalBytesReachReaderBeforeZero(bool stderr, bool merge)
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        await using SshDockerContainer container = await _alpineNoKey.StartContainerAsync(_loggerFactory, ct);
+        await using SshSession session = await SshDockerFixture.ConnectAsync(SshDockerFixture.Host, container.Port, ct);
+        await session.AuthenticateWithPasswordAsync(
+            SshDockerFixture.TestUser, SshDockerFixture.TestPassword, cancellationToken: ct);
+        await using SshChannel channel = await session.OpenSessionAsync(ct);
+        if (merge)
+        {
+            await channel.SetExtendedDataModeAsync(SshExtendedDataMode.Merge, ct);
+        }
+        await channel.ExecAsync(stderr ? "read go && printf tail >&2" : "read go && printf tail", ct);
+
+        // Hold the data reader immediately after an empty drain. The EOF
+        // waiter then reads both the final bytes and EOF from the live peer.
+        using var stop = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        stop.CancelAfter(TimeSpan.FromSeconds(15));
+        var empty = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var resume = new ManualResetEventSlim();
+        channel.AfterEmptyDrainForTest = () =>
+        {
+            channel.AfterEmptyDrainForTest = null;
+            empty.SetResult();
+            resume.Wait(stop.Token);
+        };
+
+        Task<string> read = Task.Run(() => DrainStreamAsync((buffer, token) => stderr && !merge
+            ? channel.ReadStderrAsync(buffer, token) : channel.ReadAsync(buffer, token), stop.Token), stop.Token);
+        try
+        {
+            await empty.Task.WaitAsync(stop.Token);
+            await channel.WriteAsync("go\n"u8.ToArray(), stop.Token);
+            await channel.WaitEofAsync(stop.Token);
+        }
+        finally
+        {
+            resume.Set();
+        }
+
+        Assert.Equal("tail", await read);
+        Assert.True(channel.IsEof);
+        Assert.Equal(0, await channel.GetExitStatusAsync(stop.Token));
+    }
+
     // ── Helpers ──────────────────────────────────────────────────────────────
 
     /// <summary>

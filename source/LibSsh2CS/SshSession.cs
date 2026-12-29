@@ -1,6 +1,5 @@
 using System.Buffers;
 using System.Buffers.Binary;
-using System.Collections.Concurrent;
 using System.Diagnostics.CodeAnalysis;
 using System.IO.Pipelines;
 using System.Security.Cryptography;
@@ -103,18 +102,14 @@ public sealed class SshSession : IAsyncDisposable
     // inbound CHANNEL_OPEN "forwarded-tcpip" dispatch (parity
     // packet.c:137-141). SshSession.ListenForwardAsync adds; SshListener.DisposeAsync
     // removes via SshSession.UnregisterListener.
-    private readonly ConcurrentDictionary<(string Host, int Port), SshListener> _listeners = new();
+    private readonly Dictionary<(string Host, int Port), SshListener> _listeners = [];
 
     private PacketWriter? _writer;
     private PacketQueue? _queue;
     private readonly ArrayPool<byte>? _payloadPool;
 
-    // CA2213 false positive: the dispose call `_channelRouter?.Dispose()`
-    // in DisposeAsync is genuine, but the nullable annotation combined with
-    // the listener-teardown block pushes the analyzer
-    // past its flow-analysis budget. The field is disposed along every
-    // code path that assigns it.
-    [SuppressMessage("Usage", "CA2213:Disposable fields should be disposed", Justification = "the dispose call `_channelRouter?.Dispose()` in DisposeAsync is genuine, but the nullable annotation combined with the listener-teardown block pushes the analyzer past its flow-analysis budget. The field is disposed along every code path that assigns it.")]
+    [SuppressMessage("Usage", "CA2213:Disposable fields should be disposed",
+        Justification = "ReleaseTransportAsync disposes the router on both handshake failure and session disposal.")]
     private ChannelRouter? _channelRouter;
     private NegotiatedMethods? _negotiated;
     private string? _serverBanner;
@@ -127,7 +122,8 @@ public sealed class SshSession : IAsyncDisposable
     private IReadOnlyList<string>? _serverSigAlgsView;
     private string? _userAuthBanner;
     private bool _authenticated;
-    private bool _handshakeCompleted;
+    private volatile bool _handshakeCompleted;
+    internal bool HandshakeCompleted => _handshakeCompleted;
     private int _handshakeStarted;   // 0/1 re-entry guard for HandshakeAsync (reset on failure so a retry is allowed)
     private int _disposed;   // 0/1 (Interlocked guard; bool fields cannot be exchanged atomically)
 
@@ -136,7 +132,7 @@ public sealed class SshSession : IAsyncDisposable
     /// teardown. Read via the atomic-guarded int field; used by the public
     /// entry-point guards.
     /// </summary>
-    internal bool IsDisposed => _disposed != 0;
+    internal bool IsDisposed => Volatile.Read(ref _disposed) != 0;
 
     /// <summary>
     /// Constructs a new session with default preferences, flags, and rekey policy.
@@ -249,7 +245,11 @@ public sealed class SshSession : IAsyncDisposable
     /// without running a full KEX. Mirrors the <c>ChannelTestHarness</c>
     /// pattern in the test project.
     /// </summary>
-    internal void SetWriterForTest(PacketWriter writer) => _writer = writer;
+    internal void SetWriterForTest(PacketWriter writer)
+    {
+        _writer = writer;
+        _handshakeCompleted = true;
+    }
 
     /// <summary>
     /// Sets the channel router directly, bypassing the
@@ -257,7 +257,11 @@ public sealed class SshSession : IAsyncDisposable
     /// drive <see cref="SendGlobalRequestAsync"/> against a cleartext pipe
     /// without running a full KEX.
     /// </summary>
-    internal void SetChannelRouterForTest(ChannelRouter router) => _channelRouter = router;
+    internal void SetChannelRouterForTest(ChannelRouter router)
+    {
+        _channelRouter = router;
+        _handshakeCompleted = true;
+    }
 
     // ── Internal accessors for SshUserAuth ──────────────────────────────────
 
@@ -540,7 +544,7 @@ public sealed class SshSession : IAsyncDisposable
     /// <see cref="HandshakeAsync(IDuplexPipe, HostKeyVerificationCallback, CancellationToken)"/> completes.</exception>
     public string HostKeyHash(SshHostKeyHashType type)
     {
-        if (_hostKey is null)
+        if (!_handshakeCompleted || _hostKey is null)
         {
             throw new InvalidOperationException("HostKey is not available until HandshakeAsync completes.");
         }
@@ -613,24 +617,7 @@ public sealed class SshSession : IAsyncDisposable
         }
         catch
         {
-            _channelRouter?.Dispose();
-            _queue?.Dispose();
-
-            // Failure-path cleanup: dispose the fresh writer/queue/router
-            // (they hold cipher/MAC/semaphore state) so nothing leaks and a
-            // retry starts clean. PacketWriter/PacketReader dispose only their
-            // OWN state — the caller-owned pipes are untouched.
-            if (_writer is not null)
-            {
-                await _writer.DisposeAsync().ConfigureAwait(false);
-            }
-
-            if (_queue is not null)
-            {
-                await _queue.Reader.DisposeAsync().ConfigureAwait(false);
-            }
-
-            _channelRouter?.Dispose();
+            await ReleaseTransportAsync().ConfigureAwait(false);
 
             // Clear the cached handshake state so the public surface reports
             // "not available" after a failed handshake: HostKey/SessionId are
@@ -683,8 +670,8 @@ public sealed class SshSession : IAsyncDisposable
         // when the caller set a language, and broke the rekey exchange hash.
         string clientBanner = DefaultClientBanner;
         byte[] cb = Encoding.ASCII.GetBytes(clientBanner + "\r\n");
-        await transport.Output.WriteAsync(cb, cancellationToken).ConfigureAwait(false);
-        await transport.Output.FlushAsync(cancellationToken).ConfigureAwait(false);
+        await PacketWriter.WriteToPipeAsync(transport.Output, cb, SshErrorCode.BannerSend, cancellationToken)
+            .ConfigureAwait(false);
 
         _serverBanner = await ReadServerBannerAsync(transport.Input, cancellationToken).ConfigureAwait(false);
 
@@ -693,7 +680,7 @@ public sealed class SshSession : IAsyncDisposable
         await _writer.WritePacketAsync(PacketType.KexInit, clientKexInit, cancellationToken)
             .ConfigureAwait(false);
 
-        RawPacket serverKexInitPkt = await _queue.WaitForTypeAsync(PacketType.KexInit, cancellationToken)
+        using RawPacket serverKexInitPkt = await _queue.WaitForTypeAsync(PacketType.KexInit, cancellationToken)
             .ConfigureAwait(false);
         byte[] serverKexInit = serverKexInitPkt.Payload.ToArray();
 
@@ -765,8 +752,6 @@ public sealed class SshSession : IAsyncDisposable
             SetServerSignatureAlgorithms(ext.ServerSignatureAlgorithms);
         }
 
-        _handshakeCompleted = true;
-
         // ── Rekey time-trigger baseline ───────────────────
         // Captured AFTER handshake completion so the 1hr window starts at the
         // first post-KEX moment (the moment the session is usable for auth).
@@ -794,7 +779,10 @@ public sealed class SshSession : IAsyncDisposable
         // The router's inbound CHANNEL_OPEN "forwarded-tcpip" dispatch calls
         // this closure to find the listener matching the (host, port) the
         // server is forwarding for.
-        _channelRouter.ConfigureListenerLookup((host, port) => TryGetListener(host, port));
+        _channelRouter.ConfigureListenerLookup(TryGetListener);
+
+        // Publish readiness only after every transport callback is installed.
+        _handshakeCompleted = true;
     }
 
     /// <summary>
@@ -830,12 +818,11 @@ public sealed class SshSession : IAsyncDisposable
     /// <see cref="HandshakeAsync(IDuplexPipe, HostKeyVerificationCallback, CancellationToken)"/> completes.</exception>
     public async Task RekeyAsync(CancellationToken cancellationToken = default)
     {
-        if (_writer is null || _queue is null || _negotiated is null || _sessionId is null)
+        ObjectDisposedException.ThrowIf(IsDisposed, this);
+        if (!_handshakeCompleted || _writer is null || _queue is null || _negotiated is null || _sessionId is null)
         {
             throw new InvalidOperationException("RekeyAsync requires a completed handshake.");
         }
-
-        ObjectDisposedException.ThrowIf(IsDisposed, this);
 
         // ── Re-entry guard ──────────────────────────────
         // Two trigger paths converge here: server-initiated KEXINIT
@@ -864,13 +851,16 @@ public sealed class SshSession : IAsyncDisposable
             await _writer.WritePacketAsync(PacketType.KexInit, clientKexInit, cancellationToken)
                 .ConfigureAwait(false);
 
-            RawPacket serverKexInitPkt = await _queue.WaitForTypeAsync(PacketType.KexInit, cancellationToken)
+            using RawPacket serverKexInitPkt = await _queue.WaitForTypeAsync(PacketType.KexInit, cancellationToken)
                 .ConfigureAwait(false);
             byte[] serverKexInit = serverKexInitPkt.Payload.ToArray();
 
             KexInit clientInit = KeyExchange.ParseKexInit(clientKexInit);
             KexInit serverInit = KeyExchange.ParseKexInit(serverKexInit);
-            _negotiated = KeyExchange.Negotiate(clientInit, serverInit);
+            // Only the initial exchange negotiates strict KEX. OpenSSH can
+            // omit the marker on rekey, but every NEWKEYS still follows the
+            // original sequence-number policy in both directions.
+            _negotiated = KeyExchange.Negotiate(clientInit, serverInit) with { StrictKex = _queue.StrictKex };
 
             // The user's key callback is not re-invoked on rekey (the host key
             // is already trusted from the initial handshake), but libssh2 DOES
@@ -928,7 +918,7 @@ public sealed class SshSession : IAsyncDisposable
     public Task<SshChannel> OpenSessionAsync(CancellationToken cancellationToken = default)
     {
         ObjectDisposedException.ThrowIf(IsDisposed, this);
-        if (_writer is null || _channelRouter is null)
+        if (!_handshakeCompleted || _writer is null || _channelRouter is null)
         {
             throw new InvalidOperationException(
                 "SshSession must complete HandshakeAsync before opening a channel.");
@@ -958,7 +948,7 @@ public sealed class SshSession : IAsyncDisposable
         CancellationToken cancellationToken = default)
     {
         ObjectDisposedException.ThrowIf(IsDisposed, this);
-        if (_writer is null || _channelRouter is null)
+        if (!_handshakeCompleted || _writer is null || _channelRouter is null)
         {
             throw new InvalidOperationException(
                 "SshSession must complete HandshakeAsync before opening a channel.");
@@ -988,7 +978,7 @@ public sealed class SshSession : IAsyncDisposable
         CancellationToken cancellationToken = default)
     {
         ObjectDisposedException.ThrowIf(IsDisposed, this);
-        if (_writer is null || _channelRouter is null)
+        if (!_handshakeCompleted || _writer is null || _channelRouter is null)
         {
             throw new InvalidOperationException(
                 "SshSession must complete HandshakeAsync before opening a channel.");
@@ -1025,13 +1015,14 @@ public sealed class SshSession : IAsyncDisposable
     /// <returns>The new listener, registered with this session.</returns>
     /// <exception cref="SshException">Thrown with
     /// <see cref="SshErrorCode.RequestDenied"/> if the server refuses
-    /// (REQUEST_FAILURE).</exception>
+    /// (REQUEST_FAILURE), or <see cref="SshErrorCode.Proto"/> if the server
+    /// omits a requested port assignment or returns an invalid port.</exception>
     public async Task<SshListener> ListenForwardAsync(
         string? host, int port, int queueMaxSize = 16,
         CancellationToken cancellationToken = default)
     {
         ObjectDisposedException.ThrowIf(IsDisposed, this);
-        if (_channelRouter is null)
+        if (!_handshakeCompleted || _channelRouter is null)
         {
             throw new InvalidOperationException(
                 "SshSession must complete HandshakeAsync before listening for forwards.");
@@ -1040,45 +1031,67 @@ public sealed class SshSession : IAsyncDisposable
         // channel.c:550-551 — default host when null.
         host ??= "0.0.0.0";
 
-        // channel.c:577-582 — tcpip-forward request body. UTF-8 encode (the C
-        // sends raw bytes; ASCII would replace non-ASCII bytes with '?' —
-        // consistent with the direct-tcpip path).
-        // want_reply=1 — the reply carries the server-assigned port when port is zero.
-        RawPacket reply = await SendForwardRequestAsync("tcpip-forward", host, port,
-            wantReply: true, cancellationToken).ConfigureAwait(false);
-
-        // channel.c:650-656 — if the caller passed port=0 and the reply body
-        // has a u32, use that as the bound port.
-        int boundPort = port;
-        if (port == 0 && reply.Payload.Length >= 1 + 4)
+        SshListener? listener = null;
+        try
         {
-            boundPort = (int)BinaryPrimitives.ReadUInt32BigEndian(reply.Payload.Span.Slice(1, 4));
+            using RawPacket reply = await _channelRouter.SendGlobalRequestAsync(
+                "tcpip-forward", GlobalRequest.GetForwardExtraLength(host), (host, port), GlobalRequest.WriteForwardExtra,
+                wantReply: true, discardReply: false, onSuccess: RegisterBinding, cancellationToken).ConfigureAwait(false);
+            return listener!;
+        }
+        catch
+        {
+            // A concurrent reader may have published the binding before a
+            // failed flush or cancellation reached the caller.
+            if (listener is not null)
+            {
+                await listener.DisposeAsync().ConfigureAwait(false);
+            }
+            throw;
         }
 
-        var listener = new SshListener(this, host, boundPort, queueMaxSize);
-        _listeners[(host, boundPort)] = listener;
-        return listener;
+        void RegisterBinding(RawPacket reply)
+        {
+            int boundPort = port;
+            if (port == 0)
+            {
+                uint assigned = reply.Payload.Length >= 5 ? BinaryPrimitives.ReadUInt32BigEndian(reply.Payload.Span.Slice(1)) : 0;
+                if (assigned is 0 or > 65535)
+                {
+                    throw new SshException(SshErrorCode.Proto, "Missing or invalid assigned TCP forwarding port.");
+                }
+
+                boundPort = (int)assigned;
+            }
+
+            lock (_listeners)
+            {
+                ObjectDisposedException.ThrowIf(IsDisposed, this);
+                listener = new SshListener(this, host, boundPort, queueMaxSize);
+                _listeners[(host, boundPort)] = listener;
+            }
+        }
     }
 
-    /// <summary>
-    /// Removes a listener from the session's registry. Called by
-    /// <see cref="SshListener.DisposeAsync"/> after it has sent
-    /// <c>cancel-tcpip-forward</c> and drained its accept queue. Internal
-    /// — listeners are unregistered only by their own Dispose path.
-    /// </summary>
     internal void UnregisterListener(SshListener listener)
-        => _listeners.TryRemove((listener.Host, listener.BoundPort), out _);
+    {
+        lock (_listeners)
+        {
+            (string Host, int BoundPort) key = (listener.Host, listener.BoundPort);
+            if (_listeners.GetValueOrDefault(key) == listener)
+            {
+                _listeners.Remove(key);
+            }
+        }
+    }
 
-    /// <summary>
-    /// Looks up a listener by (host, port). Internal — used by the
-    /// <see cref="ChannelRouter"/>'s inbound <c>SSH_MSG_CHANNEL_OPEN
-    /// "forwarded-tcpip"</c> dispatch (parity packet.c:137-141).
-    /// Returns <see langword="null"/> if no listener matches — the router
-    /// then sends <c>CHANNEL_OPEN_FAILURE</c> with
-    /// <c>SSH_OPEN_ADMINISTRATIVELY_PROHIBITED</c>.
-    /// </summary>
     internal SshListener? TryGetListener(string host, int port)
-        => _listeners.TryGetValue((host, port), out SshListener? listener) ? listener : null;
+    {
+        lock (_listeners)
+        {
+            return _listeners.GetValueOrDefault((host, port));
+        }
+    }
 
     // ── KeepAlive ───────────────────────────────────────────
 
@@ -1129,8 +1142,8 @@ public sealed class SshSession : IAsyncDisposable
     /// <see cref="ConfigureKeepAlive"/> was called with <c>wantReply=true</c>,
     /// the packet is sent with <c>want_reply=1</c> but the reply is NOT
     /// awaited — parity with <c>keepalive.c:82-93</c>, where libssh2 never
-    /// reads the reply. A late <c>SSH_MSG_REQUEST_SUCCESS/FAILURE</c> (81/82)
-    /// is dropped by the router when no global-request waiter is registered.
+    /// reads the reply. The router consumes its position in the global reply
+    /// sequence without handing it to another request.
     /// </para>
     /// </remarks>
     /// <param name="cancellationToken">Cooperative cancellation.</param>
@@ -1151,7 +1164,7 @@ public sealed class SshSession : IAsyncDisposable
         }
 
         ObjectDisposedException.ThrowIf(IsDisposed, this);
-        if (_writer is null)
+        if (!_handshakeCompleted || _writer is null)
         {
             throw new InvalidOperationException(
                 "SshSession must complete HandshakeAsync before sending keepalive.");
@@ -1179,19 +1192,16 @@ public sealed class SshSession : IAsyncDisposable
     /// <summary>Slow path of <see cref="SendKeepAliveAsync"/>: sends the GLOBAL_REQUEST packet (network IO).</summary>
     private async Task<int> SendKeepAliveSlowAsync(long nowTicks, CancellationToken cancellationToken)
     {
-        // Build + send the GLOBAL_REQUEST packet (keepalive.c:74-89).
-        // Fire-and-forget in BOTH want_reply modes — parity with
-        // keepalive.c:82-93, where libssh2 sends the keepalive with the
-        // configured want_reply flag but NEVER reads the reply (a late
-        // 81/82 is dropped by the router when no waiter is registered).
-        // Previously wantReply=true routed through
-        // ChannelRouter.SendGlobalRequestAsync, which awaits the reply
-        // under the single-slot global-request semaphore: a server that
-        // ignores the request left SendKeepAliveAsync blocked indefinitely
-        // and blocked concurrent tcpip-forward/cancel requests.
-        await _writer!.WriteGlobalRequestPacketAsync(KeepAlive.RequestName, _keepaliveWantReply,
-            0, 0, static (_, _) => { }, cancellationToken)
-            .ConfigureAwait(false);
+        if (_keepaliveWantReply)
+        {
+            await _channelRouter!.SendGlobalRequestAsync(KeepAlive.RequestName, 0, 0, static (_, _) => { },
+                wantReply: true, discardReply: true, onSuccess: null, cancellationToken).ConfigureAwait(false);
+        }
+        else
+        {
+            await _writer!.WriteGlobalRequestPacketAsync(KeepAlive.RequestName, false,
+                0, 0, static (_, _) => { }, cancellationToken).ConfigureAwait(false);
+        }
 
         // keepalive.c:91 — update last_sent AFTER a successful send.
         _lastKeepaliveTimestampTicks = nowTicks;
@@ -1205,9 +1215,8 @@ public sealed class SshSession : IAsyncDisposable
     /// Sends an <c>SSH_MSG_GLOBAL_REQUEST</c> (RFC 4254 §4) and, when
     /// <paramref name="wantReply"/> is <see langword="true"/>, awaits the
     /// peer's <c>REQUEST_SUCCESS</c> (81) or <c>REQUEST_FAILURE</c> (82).
-    /// Internal — used by listener setup (<c>tcpip-forward</c>) and
-    /// teardown (<c>cancel-tcpip-forward</c>). Delegates to the channel router,
-    /// which owns the single-slot reply machinery.
+    /// Delegates pre-encoded request data to the channel router, which
+    /// tracks global replies in wire order.
     /// </summary>
     /// <exception cref="InvalidOperationException">Thrown if called before
     /// <see cref="HandshakeAsync(IDuplexPipe, HostKeyVerificationCallback, CancellationToken)"/> completes.</exception>
@@ -1218,26 +1227,13 @@ public sealed class SshSession : IAsyncDisposable
         string name, ReadOnlyMemory<byte> extra, bool wantReply, CancellationToken cancellationToken)
     {
         ObjectDisposedException.ThrowIf(IsDisposed, this);
-        if (_channelRouter is null)
+        if (!_handshakeCompleted || _channelRouter is null)
         {
             throw new InvalidOperationException(
                 "SshSession must complete HandshakeAsync before sending a global request.");
         }
 
         return _channelRouter.SendGlobalRequestAsync(name, extra, wantReply, cancellationToken);
-    }
-
-    internal Task<RawPacket> SendForwardRequestAsync(string name, string host, int port,
-        bool wantReply, CancellationToken cancellationToken)
-    {
-        ObjectDisposedException.ThrowIf(IsDisposed, this);
-        if (_channelRouter is null)
-        {
-            throw new InvalidOperationException(
-                "SshSession must complete HandshakeAsync before sending a global request.");
-        }
-        return _channelRouter.SendGlobalRequestAsync(name, GlobalRequest.GetForwardExtraLength(host),
-            (host, port), GlobalRequest.WriteForwardExtra, wantReply, cancellationToken);
     }
 
     // ── Disconnect ───────────────────────────────────────────────────────────
@@ -1272,9 +1268,9 @@ public sealed class SshSession : IAsyncDisposable
         string lang,
         CancellationToken cancellationToken)
     {
-        if (_writer is null)
+        if (!_handshakeCompleted || _writer is null)
         {
-            return;   // nothing to disconnect — handshake not started
+            return;   // No established transport to disconnect.
         }
 
         // The C rejects a description/language longer than 256 BYTES
@@ -1338,19 +1334,24 @@ public sealed class SshSession : IAsyncDisposable
 
         try
         {
-            // Tear down any live listeners BEFORE the writer goes away
-            // (so each listener's cancel-tcpip-forward send has a chance). Swallow
-            // errors — teardown is best-effort.
-            if (_listeners is not null && !_listeners.IsEmpty)
+            // Synchronize with reply-time publication. No new listener can
+            // register after disposal has been published.
+            SshListener[] listeners;
+            lock (_listeners)
             {
-                foreach (SshListener listener in _listeners.Values)
-                {
-                    try
-                    {
-                        await listener.DisposeAsync().ConfigureAwait(false);
-                    }
-                    catch (SshException) { }
-                }
+                listeners = _listeners.Values.ToArray();
+                _listeners.Clear();
+            }
+            foreach (SshListener listener in listeners)
+            {
+                await listener.DisposeAsync().ConfigureAwait(false);
+            }
+
+            // A confirmation already in progress may still need to send
+            // CHANNEL_CLOSE. Finish it before sending our last packet.
+            if (_channelRouter is not null)
+            {
+                await _channelRouter.StopAsync().ConfigureAwait(false);
             }
 
             if (_handshakeCompleted && _writer is not null)
@@ -1369,24 +1370,46 @@ public sealed class SshSession : IAsyncDisposable
                     // Best-effort; ignore errors during teardown.
                 }
             }
-
-            if (_writer is not null)
-            {
-                await _writer.DisposeAsync().ConfigureAwait(false);
-            }
-
-            if (_queue is not null)
-            {
-                await _queue.Reader.DisposeAsync().ConfigureAwait(false);
-            }
-
-            // Dispose the cooperative-pumper lock owned by the router.
-            _channelRouter?.Dispose();
         }
         finally
         {
-            _channelRouter?.Dispose();
-            _queue?.Dispose();
+            await ReleaseTransportAsync().ConfigureAwait(false);
+        }
+    }
+
+    private async ValueTask ReleaseTransportAsync()
+    {
+        // The caller still owns both pipes, including after handshake failure.
+        _handshakeCompleted = false;
+        ChannelRouter? router = _channelRouter;
+        PacketQueue? queue = _queue;
+        PacketWriter? writer = _writer;
+        _channelRouter = null;
+        _queue = null;
+        _writer = null;
+
+        if (router is not null)
+        {
+            router.Dispose(); // Also releases the queue.
+        }
+        else
+        {
+            queue?.Dispose();
+        }
+
+        try
+        {
+            if (writer is not null)
+            {
+                await writer.DisposeAsync().ConfigureAwait(false);
+            }
+        }
+        finally
+        {
+            if (queue is not null)
+            {
+                await queue.Reader.DisposeAsync().ConfigureAwait(false);
+            }
         }
     }
 
@@ -1435,11 +1458,13 @@ public sealed class SshSession : IAsyncDisposable
             ReadResult result = await reader.ReadAsync(ct).ConfigureAwait(false);
             if (result.IsCompleted && result.Buffer.IsEmpty)
             {
+                reader.AdvanceTo(result.Buffer.End);
                 throw new SshException(SshErrorCode.BannerRecv, "EOF reading server banner");
             }
 
             if (result.IsCanceled)
             {
+                reader.AdvanceTo(result.Buffer.Start);
                 throw new OperationCanceledException(ct);
             }
 

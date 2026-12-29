@@ -17,8 +17,7 @@ namespace LibSsh2CS.UnitTests.Transport;
 /// <item>wantReply=false is fire-and-forget (no await).</item>
 /// <item>Inbound SSH_MSG_GLOBAL_REQUEST (80) from the server is auto-failed
 /// with REQUEST_FAILURE (libssh2 parity).</item>
-/// <item>Single-slot serialization: concurrent wantReply=true callers do not
-/// crosstalk.</item>
+/// <item>Concurrent requests receive their replies in wire order.</item>
 /// </list>
 /// </summary>
 public class GlobalRequestTests
@@ -392,77 +391,41 @@ public class GlobalRequestTests
         Assert.DoesNotContain(PacketType.RequestFailure, outboundTypes);
     }
 
-    // ── Single-slot serialization ────────────────────────────────────────
-
     [Fact]
-    public async Task SendGlobalRequest_ConcurrentWantReplyTrueCallers_SerializeViaLock()
+    public async Task SendGlobalRequest_ConcurrentCallersReceiveDistinctRepliesInWireOrder()
     {
-        CancellationToken cancellationToken = TestContext.Current.CancellationToken;
-        // Two concurrent wantReply=true callers must not crosstalk. The
-        // _globalReplyLock serializes them: whichever call acquires the lock
-        // first sends its GLOBAL_REQUEST and awaits its reply; the second
-        // call is blocked at the lock until the first completes. The order
-        // is non-deterministic (Task.Run doesn't guarantee scheduling), so
-        // we just assert both names appear and the wire output has exactly
-        // two GLOBAL_REQUEST packets with no interleaving.
+        CancellationToken ct = TestContext.Current.CancellationToken;
         using var h = new GlobalRequestHarness();
 
-        var call1Done = new TaskCompletionSource<bool>();
-        var call2Done = new TaskCompletionSource<bool>();
+        Task<RawPacket> Send(string name) => Task.Run(
+            () => h.Router.SendGlobalRequestAsync(name, default, wantReply: true, ct), ct);
+        Task<RawPacket> a = Send("first-request");
+        Task<RawPacket> b = Send("second-request");
 
-        Task<RawPacket> t1 = Task.Run(async () =>
-        {
-            using RawPacket result = await h.Router.SendGlobalRequestAsync(
-                "first-request", default, wantReply: true,
-                cancellationToken: cancellationToken);
-            call1Done.TrySetResult(true);
-            return result;
-        }, cancellationToken);
-
-        Task<RawPacket> t2 = Task.Run(async () =>
-        {
-            using RawPacket result = await h.Router.SendGlobalRequestAsync(
-                "second-request", default, wantReply: true,
-                cancellationToken: cancellationToken);
-            call2Done.TrySetResult(true);
-            return result;
-        }, cancellationToken);
-
-        // Give both tasks a moment to enter SendGlobalRequestAsync and contest
-        // the lock. The pump itself runs inside SendGlobalRequestAsync.
-        await Task.WhenAny(t1, Task.Delay(50, cancellationToken));
-        await Task.WhenAny(t2, Task.Delay(50, cancellationToken));
-
-        // Read the first GLOBAL_REQUEST off the wire.
-        using RawPacket first = await h.ServerReader.ReadPacketAsync(cancellationToken);
+        // Observe both sends before returning either reply. The order on
+        // the wire is the only way to associate responses with callers.
+        using RawPacket first = await h.ServerReader.ReadPacketAsync(ct);
+        using RawPacket second = await h.ServerReader.ReadPacketAsync(ct).AsTask().WaitAsync(TimeSpan.FromSeconds(3), ct);
         Assert.Equal(PacketType.GlobalRequest, first.Type);
-        string firstName = ReadNameAt(first.Payload.ToArray(), 1);
-        Assert.True(firstName is "first-request" or "second-request");
-
-        // Reply to whoever went first.
-        byte[] reply1 = new byte[] { (byte)PacketType.RequestSuccess };
-        await h.ServerWriter.WriteAsync(
-            GlobalRequestHarness.FrameCleartextPacket(PacketType.RequestSuccess, reply1),
-            cancellationToken);
-
-        // Wait briefly for the lock to release + the second caller to send.
-        await Task.WhenAny(Task.WhenAll(call1Done.Task, call2Done.Task), Task.Delay(500, cancellationToken));
-
-        // Read the second GLOBAL_REQUEST.
-        using RawPacket second = await h.ServerReader.ReadPacketAsync(cancellationToken);
         Assert.Equal(PacketType.GlobalRequest, second.Type);
+        string firstName = ReadNameAt(first.Payload.ToArray(), 1);
         string secondName = ReadNameAt(second.Payload.ToArray(), 1);
-        Assert.True(secondName is "first-request" or "second-request");
-        Assert.NotEqual(firstName, secondName);
+        Assert.True(firstName is "first-request" or "second-request");
+        Assert.Equal(firstName == "first-request" ? "second-request" : "first-request", secondName);
 
-        // Reply to the second caller.
-        byte[] reply2 = new byte[] { (byte)PacketType.RequestSuccess };
-        await h.ServerWriter.WriteAsync(
-            GlobalRequestHarness.FrameCleartextPacket(PacketType.RequestSuccess, reply2),
-            cancellationToken);
+        byte[] one = [PacketType.RequestSuccess, 1];
+        byte[] two = [PacketType.RequestSuccess, 2];
+        byte[] responses = [
+            .. GlobalRequestHarness.FrameCleartextPacket(PacketType.RequestSuccess, one),
+            .. GlobalRequestHarness.FrameCleartextPacket(PacketType.RequestSuccess, two),
+        ];
+        await h.ServerWriter.WriteAsync(responses, ct);
         h.CompleteInbound();
 
-        await Task.WhenAll(t1, t2);
+        using RawPacket resultA = await a.WaitAsync(TimeSpan.FromSeconds(3), ct);
+        using RawPacket resultB = await b.WaitAsync(TimeSpan.FromSeconds(3), ct);
+        Assert.Equal(firstName == "first-request" ? one : two, resultA.Payload.ToArray());
+        Assert.Equal(firstName == "first-request" ? two : one, resultB.Payload.ToArray());
     }
 
     // ── Helpers ──────────────────────────────────────────────────────────

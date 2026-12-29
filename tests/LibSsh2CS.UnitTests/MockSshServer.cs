@@ -18,9 +18,8 @@ namespace LibSsh2CS.UnitTests;
 /// </summary>
 /// <remarks>
 /// <para>
-/// The server speaks curve25519-sha256 + aes256-ctr + hmac-sha2-256 +
-/// ssh-ed25519, the same negotiated set the existing
-/// <c>RunExchangeFlowTests</c> mock uses. The server's host key is an
+/// The server uses curve25519-sha256 and accepts the client's negotiated
+/// transport methods. The server's host key is an
 /// Ed25519 keypair generated fresh per handshake, and the KEXDH_REPLY
 /// carries a REAL Ed25519 signature over the exchange hash — the session
 /// verifies the hostkey signature internally on every exchange (parity with
@@ -31,10 +30,15 @@ namespace LibSsh2CS.UnitTests;
 /// and rekey tests. <see cref="Dispose"/> completes both pipes.
 /// </para>
 /// </remarks>
-internal sealed class MockSshServer : IDisposable
+internal sealed class MockSshServer(PipeOptions? clientOptions = null) : IDisposable
 {
-    private readonly Pipe _c2s = new();
+    private readonly Pipe _c2s = new(clientOptions ?? PipeOptions.Default);
     private readonly Pipe _s2c = new();
+
+    private byte[]? _sessionId;
+
+    /// <summary>Whether the next KEXINIT contains the server's strict-KEX marker.</summary>
+    public bool AdvertiseStrictKex { get; set; } = true;
 
     /// <summary>The negotiated methods (set after RunAsync completes the KEXINIT parse).</summary>
     public NegotiatedMethods? Negotiated { get; private set; }
@@ -110,6 +114,29 @@ internal sealed class MockSshServer : IDisposable
                 $"client banner mismatch: expected '{clientBanner}', got '{gotClientBanner}'");
         }
 
+        await ExchangeKeysAsync(clientBanner, cancellationToken).ConfigureAwait(false);
+
+        // ── SERVICE_REQUEST → SERVICE_ACCEPT ─────────────────────────────
+        using RawPacket svcReq = await serverReader.ReadPacketAsync(cancellationToken).ConfigureAwait(false);
+        AssertType(PacketType.ServiceRequest, svcReq);
+        // Echo "ssh-userauth" back in the SERVICE_ACCEPT (or the override,
+        // which drives the client's post-KEX Proto failure path).
+        byte[] svc = Encoding.ASCII.GetBytes(ServiceAcceptOverride);
+        byte[] svcAccept = new byte[1 + 4 + svc.Length];
+        svcAccept[0] = (byte)PacketType.ServiceAccept;
+        BinaryPrimitives.WriteUInt32BigEndian(svcAccept.AsSpan(1, 4), (uint)svc.Length);
+        Buffer.BlockCopy(svc, 0, svcAccept, 5, svc.Length);
+        await serverWriter.WritePacketAsync(PacketType.ServiceAccept, svcAccept, cancellationToken)
+            .ConfigureAwait(false);
+    }
+
+    /// <summary>Answer an initial exchange or a rekey on the existing transport.</summary>
+    public async Task ExchangeKeysAsync(string clientBanner, CancellationToken cancellationToken)
+    {
+        PacketReader serverReader = ServerPacketReader!;
+        PacketWriter serverWriter = ServerPacketWriter!;
+        string serverBanner = BannerOverride ?? "SSH-2.0-mock-sshd";
+
         // ── KEXINIT exchange ──────────────────────────────────────────────
         using RawPacket clientKexInitPkt = await serverReader.ReadPacketAsync(cancellationToken).ConfigureAwait(false);
         byte[] clientKexInit = clientKexInitPkt.Payload.ToArray();
@@ -122,19 +149,15 @@ internal sealed class MockSshServer : IDisposable
                 .ConfigureAwait(false);
         }
 
-        // Server KEXINIT: a server-style payload. The client's BuildKexInit
-        // prepends ext-info-c and kex-strict-c-v00@openssh.com to its kex list;
-        // a real server does NOT send ext-info-c (it's client-only) but DOES
-        // send kex-strict-s-v00@openssh.com (Terrapin, OpenSSH 9.6+). We build
-        // a server-style KEXINIT manually so Negotiate picks a real algorithm
-        // (not the pseudo-ext-info-c).
-        byte[] serverKexInit = BuildServerKexInit();
+        byte[] serverKexInit = BuildServerKexInit(AdvertiseStrictKex);
         await serverWriter.WritePacketAsync(PacketType.KexInit, serverKexInit, cancellationToken)
             .ConfigureAwait(false);
 
         KexInit clientInit = KeyExchange.ParseKexInit(clientKexInit);
         KexInit serverInit = KeyExchange.ParseKexInit(serverKexInit);
-        Negotiated = KeyExchange.Negotiate(clientInit, serverInit);
+        // Only the marker can change on rekey. Keep the initial agreement
+        // for all subsequent exchanges on this connection.
+        Negotiated ??= KeyExchange.Negotiate(clientInit, serverInit);
 
         // ── KEX: curve25519 (read KEXDH_INIT, compute shared secret, send REPLY) ──
         using RawPacket init = await serverReader.ReadPacketAsync(cancellationToken).ConfigureAwait(false);
@@ -195,8 +218,8 @@ internal sealed class MockSshServer : IDisposable
             .ConfigureAwait(false);
 
         // ── NEWKEYS ───────────────────────────────────────────────────────
-        AssertType(PacketType.NewKeys,
-            await serverReader.ReadPacketAsync(cancellationToken).ConfigureAwait(false));
+        using RawPacket newKeys = await serverReader.ReadPacketAsync(cancellationToken).ConfigureAwait(false);
+        AssertType(PacketType.NewKeys, newKeys);
         await serverWriter.WritePacketAsync(PacketType.NewKeys,
             new byte[] { (byte)PacketType.NewKeys }, cancellationToken).ConfigureAwait(false);
 
@@ -206,21 +229,11 @@ internal sealed class MockSshServer : IDisposable
         // client's inbound direction." The server's reader (client→server)
         // uses the CLIENT's OUTBOUND keys (A/C/E): isOutbound=true means
         // "this is the client's outbound direction."
-        await InstallKeys(serverWriter, Negotiated, SharedSecret.Value, ExchangeHash, isOutbound: false, cancellationToken);
-        await InstallKeys(serverReader, Negotiated, SharedSecret.Value, ExchangeHash, isOutbound: true, cancellationToken);
-
-        // ── SERVICE_REQUEST → SERVICE_ACCEPT ─────────────────────────────
-        using RawPacket svcReq = await serverReader.ReadPacketAsync(cancellationToken).ConfigureAwait(false);
-        AssertType(PacketType.ServiceRequest, svcReq);
-        // Echo "ssh-userauth" back in the SERVICE_ACCEPT (or the override,
-        // which drives the client's post-KEX Proto failure path).
-        byte[] svc = Encoding.ASCII.GetBytes(ServiceAcceptOverride);
-        byte[] svcAccept = new byte[1 + 4 + svc.Length];
-        svcAccept[0] = (byte)PacketType.ServiceAccept;
-        BinaryPrimitives.WriteUInt32BigEndian(svcAccept.AsSpan(1, 4), (uint)svc.Length);
-        Buffer.BlockCopy(svc, 0, svcAccept, 5, svc.Length);
-        await serverWriter.WritePacketAsync(PacketType.ServiceAccept, svcAccept, cancellationToken)
-            .ConfigureAwait(false);
+        _sessionId ??= ExchangeHash;
+        await InstallKeys(serverWriter, Negotiated, SharedSecret.Value, ExchangeHash, _sessionId,
+            isOutbound: false, cancellationToken);
+        await InstallKeys(serverReader, Negotiated, SharedSecret.Value, ExchangeHash, _sessionId,
+            isOutbound: true, cancellationToken);
     }
 
     /// <summary>The client→server pipe (the client writes here; the mock reads).</summary>
@@ -277,11 +290,11 @@ internal sealed class MockSshServer : IDisposable
     // ── Helpers ─────────────────────────────────────────────────────────
 
     /// <summary>
-    /// Builds a server-style KEXINIT payload: includes
+    /// Builds a server-style KEXINIT payload, optionally including
     /// <c>kex-strict-s-v00@openssh.com</c> (Terrapin) but NOT
     /// <c>ext-info-c</c> (client-only). Mirrors a real OpenSSH server's KEXINIT.
     /// </summary>
-    private static byte[] BuildServerKexInit()
+    private static byte[] BuildServerKexInit(bool advertiseStrictKex)
     {
         using var ms = new MemoryStream(2048);
         ms.WriteByte((byte)PacketType.KexInit);
@@ -295,7 +308,7 @@ internal sealed class MockSshServer : IDisposable
         string[] kexList = ["kex-strict-s-v00@openssh.com", "curve25519-sha256",
             "ecdh-sha2-nistp256", "ecdh-sha2-nistp384", "ecdh-sha2-nistp521",
             "diffie-hellman-group14-sha256"];
-        WriteNameList(ms, kexList);
+        WriteNameList(ms, advertiseStrictKex ? kexList : kexList[1..]);
         // Hostkey list: ssh-ed25519 ONLY for the non-ecdsa names (the client's
         // default preference order is ecdsa-* first, so any ecdsa entry here
         // would win the client-pref-first negotiation and the mock would need
@@ -410,7 +423,7 @@ internal sealed class MockSshServer : IDisposable
     }
 
     private static async Task InstallKeys(object rw, NegotiatedMethods neg,
-        System.Numerics.BigInteger k, byte[] h, bool isOutbound,
+        System.Numerics.BigInteger k, byte[] h, byte[] sessionId, bool isOutbound,
         CancellationToken cancellationToken)
     {
         string cipherName = isOutbound ? neg.CipherCs : neg.CipherSc;
@@ -422,14 +435,14 @@ internal sealed class MockSshServer : IDisposable
         char keyLetter = isOutbound ? 'C' : 'D';
         char macLetter = isOutbound ? 'E' : 'F';
 
-        byte[] iv = KeyExchange.DeriveKey(neg.Kex, k, h, h, ivLetter, cipher.IvLen);
-        byte[] encKey = KeyExchange.DeriveKey(neg.Kex, k, h, h, keyLetter, cipher.KeyLen);
+        byte[] iv = KeyExchange.DeriveKey(neg.Kex, k, h, sessionId, ivLetter, cipher.IvLen);
+        byte[] encKey = KeyExchange.DeriveKey(neg.Kex, k, h, sessionId, keyLetter, cipher.KeyLen);
         cipher.Init(encKey, iv, encrypt: isOutbound);
 
         IMac mac = aead ? MacMethods.Noop : MacMethods.Create(macName)!;
         if (!aead)
         {
-            byte[] macKey = KeyExchange.DeriveKey(neg.Kex, k, h, h, macLetter, mac.MacLen);
+            byte[] macKey = KeyExchange.DeriveKey(neg.Kex, k, h, sessionId, macLetter, mac.MacLen);
             mac.Init(macKey);
         }
 

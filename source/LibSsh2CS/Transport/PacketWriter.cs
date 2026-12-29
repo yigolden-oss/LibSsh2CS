@@ -118,9 +118,9 @@ internal sealed class PacketWriter : IAsyncDisposable
     // would reuse the old ChaCha20-Poly1305 (key, seqno) pair.
     private TaskCompletionSource? _outboundKeysPending;
 
-    // Terminal transition failure (install failure or writer disposal). Once
-    // set, further writes fail closed instead of falling back to the old key.
-    private Exception? _outboundKeyTransitionFault;
+    // A failed key transition, uncertain flush, or disposal is terminal.
+    // Further writes must never reuse cipher state or a sequence number.
+    private Exception? _outboundFault;
 
     // ── Per-packet scratch buffers ─────────────────────
     // Reused across packets under _writeLock, so the steady-state framing path
@@ -586,9 +586,9 @@ internal sealed class PacketWriter : IAsyncDisposable
             bool publishedNewKeysTransition = false;
             try
             {
-                if (Volatile.Read(ref _outboundKeyTransitionFault) is { } transitionFault)
+                if (Volatile.Read(ref _outboundFault) is { } transitionFault)
                 {
-                    throw CreateOutboundKeyTransitionException(transitionFault);
+                    throw CreateOutboundException(transitionFault);
                 }
 
                 // The pending check MUST happen under _writeLock: NEWKEYS
@@ -832,8 +832,19 @@ internal sealed class PacketWriter : IAsyncDisposable
             // The frame buffer stays valid across the await (it is a reused
             // field, not a span); it is only handed back to the pool at
             // DisposeAsync.
-            await _writer.WriteAsync(_frameScratch.WrittenMemory, cancellationToken).ConfigureAwait(false);
-            await _writer.FlushAsync(cancellationToken).ConfigureAwait(false);
+            try
+            {
+                await WriteToPipeAsync(_writer, _frameScratch.WrittenMemory, SshErrorCode.SocketSend, cancellationToken)
+                    .ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                // The pipe may already have exposed the frame. Preserve cancellation
+                // for this caller, but fail subsequent writes with a transport error.
+                AbortOutboundKeyTransition(ex as SshException
+                    ?? new SshException(SshErrorCode.SocketSend, "SSH packet delivery is uncertain.", ex));
+                throw;
+            }
 
             // ── 6. seqno increment + strict-KEX NEWKEYS reset ──────────────
             // transport.c:1269-1273. Increment first, then reset to 0 if this
@@ -864,14 +875,37 @@ internal sealed class PacketWriter : IAsyncDisposable
         }
     }
 
+    internal static async ValueTask WriteToPipeAsync(PipeWriter output, ReadOnlyMemory<byte> bytes,
+        SshErrorCode errorCode, CancellationToken cancellationToken)
+    {
+        // PipeWriter.WriteAsync includes a flush. The transport can report
+        // completion or cancellation in the result without throwing.
+        FlushResult result;
+        try
+        {
+            result = await output.WriteAsync(bytes, cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is IOException or InvalidOperationException)
+        {
+            throw new SshException(errorCode, "Failed to write to the SSH transport.", ex);
+        }
+
+        if (result.IsCanceled)
+        {
+            throw new OperationCanceledException(cancellationToken);
+        }
+
+        if (result.IsCompleted)
+        {
+            throw new SshException(errorCode, "The SSH transport has stopped reading.");
+        }
+    }
+
     /// <summary>
-    /// Wraps a terminal transition failure for a write that arrives after the
-    /// NEWKEYS transition has already faulted. Cancellation and disposal keep
-    /// their public exception types; everything else is normalized to an
-    /// <see cref="SshException"/> so callers that catch only SSH errors still
-    /// observe the failure.
+    /// Surfaces the first terminal failure to subsequent writers, retaining
+    /// the SSH error code for a failed flush or key transition.
     /// </summary>
-    private static Exception CreateOutboundKeyTransitionException(Exception cause)
+    private static Exception CreateOutboundException(Exception cause)
         => cause is SshException or ObjectDisposedException or OperationCanceledException
             ? cause
             : new SshException(SshErrorCode.Proto,
@@ -887,7 +921,7 @@ internal sealed class PacketWriter : IAsyncDisposable
     {
         ArgumentNullException.ThrowIfNull(cause);
 
-        Exception? existing = Interlocked.CompareExchange(ref _outboundKeyTransitionFault, cause, null);
+        Exception? existing = Interlocked.CompareExchange(ref _outboundFault, cause, null);
         Exception fault = existing ?? cause;
         TaskCompletionSource? pending = Interlocked.Exchange(ref _outboundKeysPending, null);
         _ = pending?.TrySetException(fault);

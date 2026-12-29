@@ -78,6 +78,51 @@ public sealed class DockerRekeyTransitionTests : IDisposable
         Assert.Equal(hostKeyBefore, session.HostKey);
     }
 
+    [Fact]
+    public async Task RepeatedRekey_StrictKex_ResetsBothDirectionsAfterEveryNewKeys()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        await using SshDockerContainer container = await _alpineNoKey.StartContainerAsync(_loggerFactory, ct);
+        await using SshSession session = await ConnectAndAuthenticateAsync(container.Port, RekeyPolicy.Never, ct);
+
+        AssertStrictKex(session);
+        for (int i = 0; i < 2; i++)
+        {
+            await session.RekeyAsync(ct);
+            Assert.Equal(0u, session.Queue!.Reader.Seqno);
+            Assert.Equal(0u, session.Writer!.Seqno);
+        }
+
+        await using SshChannel channel = await session.OpenSessionAsync(ct);
+        (string stdout, int exit) = await ExecAndDrainAsync(channel, "echo after-two-rekeys", ct);
+        Assert.Equal(0, exit);
+        Assert.Equal("after-two-rekeys\n", stdout);
+    }
+
+    [Fact]
+    public async Task ClientRekey_WithUnreadCommandOutput_DeliversEveryByteBeforeEof()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        await using SshDockerContainer container = await _alpineNoKey.StartContainerAsync(_loggerFactory, ct);
+        await using SshSession session = await ConnectAndAuthenticateAsync(container.Port, RekeyPolicy.Default, ct);
+        await using SshChannel channel = await session.OpenSessionAsync(ct);
+
+        // The shell waits until exec has been acknowledged. Use a separate
+        // Docker command as a barrier so the SSH client has no active reader
+        // while sshd sends more than eight full-sized channel packets.
+        using var stop = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        stop.CancelAfter(TimeSpan.FromSeconds(30));
+        await channel.ExecAsync("read start && seq 1 75000 && touch /tmp/output-sent", stop.Token);
+        await channel.WriteAsync("go\n"u8.ToArray(), stop.Token);
+        await container.ExecAsync("until test -f /tmp/output-sent; do sleep 0.01; done", stop.Token);
+
+        await session.RekeyAsync(stop.Token);
+        Assert.Equal(1, session.RekeyCount);
+        string output = await ReadToEndAsync(channel, stop.Token);
+        Assert.Equal(string.Join('\n', Enumerable.Range(1, 75000)) + "\n", output);
+        Assert.Equal(0, await channel.GetExitStatusAsync(stop.Token));
+    }
+
     /// <summary>
     /// A bulk client write with a tiny byte-based rekey threshold. The
     /// auto-trigger fires at write-pump boundaries, so application packets must

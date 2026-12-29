@@ -88,6 +88,62 @@ public class HandshakeReentryTests
         await session.DisposeAsync();
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task IncompleteHandshake_RejectsOperationsUntilReady(bool inProgress)
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        await using var session = new SshSession();
+        var input = new Pipe();
+        var output = new Pipe();
+        Task handshake = session.HandshakeAsync(new DuplexPipeFromPipes(input.Reader, output.Writer),
+            (_, _, _) => Task.FromResult(false), ct);
+        if (!inProgress)
+        {
+            await input.Writer.CompleteAsync();
+            await Assert.ThrowsAsync<SshException>(() => handshake);
+        }
+
+        // A canceled token keeps any mistakenly admitted call from reading the
+        // handshake pipe. The session precondition must be checked first.
+        var canceled = new CancellationToken(canceled: true);
+        try
+        {
+            await Assert.ThrowsAsync<InvalidOperationException>(() => session.OpenSessionAsync(canceled));
+            await Assert.ThrowsAsync<InvalidOperationException>(() => session.OpenDirectTcpIpAsync("host", 22, cancellationToken: canceled));
+            await Assert.ThrowsAsync<InvalidOperationException>(() => session.OpenDirectStreamLocalAsync("path", cancellationToken: canceled));
+            await Assert.ThrowsAsync<InvalidOperationException>(() => session.ListenForwardAsync("host", 0, cancellationToken: canceled));
+            await Assert.ThrowsAsync<InvalidOperationException>(() => session.AuthenticateWithPasswordAsync("user", "pass", cancellationToken: canceled));
+            session.ConfigureKeepAlive(true, 10);
+            await Assert.ThrowsAsync<InvalidOperationException>(() => session.SendKeepAliveAsync(canceled).AsTask());
+            await Assert.ThrowsAsync<InvalidOperationException>(() => session.RekeyAsync(canceled));
+
+            // Before readiness, a best-effort disconnect has no established
+            // session to notify. It must not interleave with the banner.
+            await session.DisconnectAsync(SshDisconnectReason.ByApplication, "stop", cancellationToken: ct);
+            ReadResult written = await output.Reader.ReadAsync(ct);
+            Assert.Equal(("SSH-2.0-LibSsh2CS_" + LibSsh2Version.Version + "\r\n").Length, written.Buffer.Length);
+            output.Reader.AdvanceTo(written.Buffer.End);
+        }
+        finally
+        {
+            if (inProgress)
+            {
+                await input.Writer.CompleteAsync();
+                await Assert.ThrowsAsync<SshException>(() => handshake);
+            }
+        }
+
+        // The caller owns the old input, including any final read result.
+        ReadResult eof = await input.Reader.ReadAsync(ct);
+        Assert.True(eof.IsCompleted);
+        input.Reader.AdvanceTo(eof.Buffer.End);
+        Assert.Null(session.Writer);
+        Assert.Null(session.Queue);
+        Assert.Null(session.ChannelRouter);
+    }
+
     [Fact]
     public async Task Handshake_FailedHandshake_CanRetryCleanly()
     {
@@ -122,6 +178,7 @@ public class HandshakeReentryTests
         await serverTask;
 
         await session.DisposeAsync();
+        await Assert.ThrowsAsync<ObjectDisposedException>(() => session.RekeyAsync(ct));
     }
 
     private sealed class DuplexPipeFromPipes : IDuplexPipe

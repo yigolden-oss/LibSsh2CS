@@ -22,17 +22,18 @@ namespace LibSsh2CS.UnitTests.Channel;
 internal sealed class ChannelTestHarness : IDisposable
 {
     /// <summary>Client→server pipe: the client writes, the mock server reads.</summary>
-    private readonly Pipe _c2s = new();
+    private readonly Pipe _c2s;
 
     /// <summary>Server→client pipe: the mock server writes, the client reads.</summary>
     private readonly Pipe _s2c = new();
 
     /// <summary>Constructs the harness with a fresh router over the client pipes.</summary>
-    public ChannelTestHarness(ArrayPool<byte>? payloadPool = null)
+    public ChannelTestHarness(ArrayPool<byte>? payloadPool = null, PipeOptions? outboundOptions = null)
     {
+        _c2s = new Pipe(outboundOptions ?? PipeOptions.Default);
         ClientWriter = new PacketWriter(_c2s.Writer);
-        var queue = new PacketQueue(new PacketReader(_s2c.Reader, payloadPool));
-        Router = new ChannelRouter(queue, ClientWriter);
+        Queue = new PacketQueue(new PacketReader(_s2c.Reader, payloadPool));
+        Router = new ChannelRouter(Queue, ClientWriter);
         ServerReader = new PacketReader(_c2s.Reader);
     }
 
@@ -43,6 +44,19 @@ internal sealed class ChannelTestHarness : IDisposable
 
     /// <summary>The channel router under test (sole reader of the client's inbound queue).</summary>
     public ChannelRouter Router { get; }
+
+    public PipeReader ClientReader => _s2c.Reader;
+
+    public PacketQueue Queue { get; }
+
+    public SshSession CreateSession()
+    {
+        var session = new SshSession();
+        session.SetWriterForTest(ClientWriter);
+        session.SetChannelRouterForTest(Router);
+        Router.ConfigureListenerLookup(session.TryGetListener);
+        return session;
+    }
 
     // ── Mock-server side ───────────────────────────────────────────────────
 
@@ -58,6 +72,8 @@ internal sealed class ChannelTestHarness : IDisposable
 
     /// <summary>Completes the inbound writer so the client reader observes queued packets.</summary>
     public void CompleteInbound() => _s2c.Writer.Complete();
+
+    public void CompleteOutboundReader() => _c2s.Reader.Complete();
 
     /// <summary>Completes the outbound writer so the mock-server reader sees EOF
     /// after any packets the client wrote. Used by tests that assert "the client

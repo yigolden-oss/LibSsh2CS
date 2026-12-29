@@ -1,5 +1,6 @@
 using System.Buffers;
 using System.Buffers.Binary;
+using System.Diagnostics.CodeAnalysis;
 using System.Text;
 
 using LibSsh2CS.Transport;
@@ -76,13 +77,14 @@ public sealed class SshChannel : IAsyncDisposable
     /// <c>SSH_MSG_CHANNEL_OPEN_CONFIRMATION</c> (<c>channel.remote.id</c>). We
     /// address outbound messages to this id. Set in two phases: the constructor
     /// seeds it (0 for the half-open channel during <c>OpenAsync</c>), and
-    /// <see cref="ApplyOpenConfirmation"/> sets the real value once the peer's
+    /// <see cref="DeliverOpenConfirmation"/> sets the real value once the peer's
     /// confirmation arrives.
     /// </summary>
     public uint RemoteId => _remoteId;
 
     /// <summary>Backing field for <see cref="RemoteId"/> (mutable for two-phase open).</summary>
     private uint _remoteId;
+    private bool _opening;
 
     // ── Cached CHANNEL_REQUEST names (avoid per-request ASCII encoding) ────
 
@@ -118,7 +120,7 @@ public sealed class SshChannel : IAsyncDisposable
 
     /// <summary>
     /// libssh2 <c>local.packet_size</c> — max payload the peer accepts from us.
-    /// Immutable after open; set by <see cref="ApplyOpenConfirmation"/>.
+    /// Immutable after open; set by <see cref="DeliverOpenConfirmation"/>.
     /// </summary>
     private uint _outboundMaxPacket;
 
@@ -159,6 +161,10 @@ public sealed class SshChannel : IAsyncDisposable
 
     /// <summary>FIFO of unread stdout payloads (<c>SSH_MSG_CHANNEL_DATA</c> bodies).</summary>
     private readonly Queue<DataSegment> _stdoutBuffer = new();
+
+    // Deterministic interleaving for the empty-read/EOF regression tests.
+    internal Action? AfterEmptyDrainForTest { get; set; }
+
     private bool _buffersTerminal;
 
     /// <summary>
@@ -208,8 +214,8 @@ public sealed class SshChannel : IAsyncDisposable
     /// cooperative pumper routes deliveries on a different task than the
     /// channel's own read/write continuations, so every read-modify-write on
     /// those fields must be atomic. The lock is NEVER held across an
-    /// <c>await</c> — the only nesting is pump-lock → window-lock (the pumper
-    /// delivering), so no deadlock cycle exists.
+    /// <c>await</c>. The router may take this lock under its registry lock,
+    /// so release it before calling back into the router.
     /// </summary>
     private readonly object _windowLock = new();
 
@@ -219,7 +225,7 @@ public sealed class SshChannel : IAsyncDisposable
     private bool _remoteEof;
 
     /// <summary>libssh2 <c>remote.close</c> — peer sent <c>SSH_MSG_CHANNEL_CLOSE</c>.</summary>
-    private bool _remoteClose;
+    private volatile bool _remoteClose;
 
     // ── Local state flags (libssh2 local.{eof,close}) ──────────────────────
 
@@ -230,7 +236,7 @@ public sealed class SshChannel : IAsyncDisposable
     /// <summary>libssh2 <c>local.close</c> — we have sent <c>SSH_MSG_CHANNEL_CLOSE</c>
     /// and observed the peer's CLOSE; the close handshake is complete
     /// (<c>channel.c:2714</c>). Subsequent reads return 0; writes throw.</summary>
-    private bool _localClose;
+    private volatile bool _localClose;
 
     /// <summary>
     /// Serializes same-channel <c>want_reply</c> request/reply cycles:
@@ -243,6 +249,8 @@ public sealed class SshChannel : IAsyncDisposable
     /// concurrency (concurrent reads/writes) is unaffected — only
     /// request/reply cycles on one channel serialize.
     /// </summary>
+    [SuppressMessage("Usage", "CA2213:Disposable fields should be disposed",
+        Justification = "Callers that passed the close check still need to acquire and release this gate. It never uses AvailableWaitHandle.")]
     private readonly SemaphoreSlim _requestLock = new(1, 1);
 
     /// <summary>
@@ -302,32 +310,25 @@ public sealed class SshChannel : IAsyncDisposable
     }
 
     /// <summary>
-    /// Applies the peer-advertised values from
-    /// <c>SSH_MSG_CHANNEL_OPEN_CONFIRMATION</c> (parity
-    /// <c>channel.c:259-266</c>): <paramref name="remoteId"/> is the server's
-    /// channel id (offset 5), <paramref name="outboundWindow"/> is the server's
-    /// advertised receive window (offset 9, → libssh2 <c>local.window_size</c>
-    /// = our outbound window), <paramref name="outboundMaxPacket"/> is the
-    /// server's max-packet (offset 13, → libssh2 <c>local.packet_size</c>).
-    /// Called by <see cref="OpenAsync"/> after the confirmation arrives.
+    /// Install peer state during dispatch, before a following window adjustment
+    /// or channel request can observe the half-open channel. The waiting opener
+    /// reports a malformed confirmation to its own caller.
     /// </summary>
-    internal void ApplyOpenConfirmation(uint remoteId, uint outboundWindow, uint outboundMaxPacket)
+    internal void DeliverOpenConfirmation(ReadOnlyMemory<byte> payload)
     {
-        // The channel is routable from the moment it is registered,
-        // so the open-confirmation writes take the window lock like every
-        // other mutation of these fields.
         lock (_windowLock)
         {
-            _remoteId = remoteId;
-            _outboundWindow = outboundWindow;
-            _outboundMaxPacket = outboundMaxPacket;
+            if (!_opening || payload.Length < 17)
+            {
+                return;
+            }
+
+            _remoteId = BinaryPrimitives.ReadUInt32BigEndian(payload.Span.Slice(5));
+            _outboundWindow = BinaryPrimitives.ReadUInt32BigEndian(payload.Span.Slice(9));
+            _outboundMaxPacket = BinaryPrimitives.ReadUInt32BigEndian(payload.Span.Slice(13));
+            _opening = false;
         }
     }
-
-    // ════════════════════════════════════════════════════════════════════════
-    // Internal state accessors — used by ChannelRouter (routing + enforcement)
-    // and by the channel's own read/write/close logic.
-    // ════════════════════════════════════════════════════════════════════════
 
     /// <summary>Current outbound (send) window — libssh2 <c>local.window_size</c>.</summary>
     internal uint OutboundWindow
@@ -352,6 +353,18 @@ public sealed class SshChannel : IAsyncDisposable
             lock (_windowLock)
             {
                 return _inboundWindow;
+            }
+        }
+    }
+
+    /// <summary>Credit remaining after all buffered stdout and stderr.</summary>
+    internal uint AvailableReceiveWindow
+    {
+        get
+        {
+            lock (_windowLock)
+            {
+                return _inboundWindow - _readAvail;
             }
         }
     }
@@ -815,10 +828,13 @@ public sealed class SshChannel : IAsyncDisposable
         uint localId = router.AllocateLocalId();
 
         // Construct the half-open channel with placeholder outbound values
-        // (remoteId=0, window=0, maxPacket=0); ApplyOpenConfirmation fills them
+        // (remoteId=0, window=0, maxPacket=0); DeliverOpenConfirmation fills them
         // once the peer's confirmation arrives.
         var channel = new SshChannel(writer, router, localId,
-            remoteId: 0, outboundWindow: 0, outboundMaxPacket: 0);
+            remoteId: 0, outboundWindow: 0, outboundMaxPacket: 0)
+        {
+            _opening = true,
+        };
 
         // Register BEFORE sending (parity channel.c:189 _libssh2_list_add) so
         // any early channel packet routes to this channel.
@@ -838,16 +854,16 @@ public sealed class SshChannel : IAsyncDisposable
             // could consume each other's OPEN_CONFIRMATION/FAILURE (the legacy
             // WaitAsync returns the first reply of the right type regardless of
             // recipient id).
-            RawPacket reply = await router.WaitForReplyAsync(
+            using RawPacket reply = await router.WaitForReplyAsync(
                 channel, s_openReplyTypes, cancellationToken).ConfigureAwait(false);
 
             if (reply.Type == PacketType.ChannelOpenConfirmation)
             {
-                // channel.c:259-266 — parse remote.id (offset 5), local.window_size
-                // (offset 9, → outbound), local.packet_size (offset 13, → outbound max).
-                ParseOpenConfirmation(reply.Payload,
-                    out uint remoteId, out uint outboundWindow, out uint outboundMaxPacket);
-                channel.ApplyOpenConfirmation(remoteId, outboundWindow, outboundMaxPacket);
+                if (reply.Payload.Length < 17)
+                {
+                    throw new SshException(SshErrorCode.Proto, "truncated CHANNEL_OPEN_CONFIRMATION");
+                }
+
                 return channel;
             }
 
@@ -976,25 +992,6 @@ public sealed class SshChannel : IAsyncDisposable
         int offset = 9;
         WriteString(destination, ref offset, description, Encoding.UTF8);
         WriteString(destination, ref offset, language, Encoding.ASCII);
-    }
-
-    /// <summary>
-    /// Parses <c>SSH_MSG_CHANNEL_OPEN_CONFIRMATION</c>
-    /// (<c>channel.c:251-266</c>):
-    /// <c>[91][u32 recip=localId][u32 sender=remoteId][u32 window][u32 maxPacket]</c>.
-    /// </summary>
-    private static void ParseOpenConfirmation(ReadOnlyMemory<byte> payload,
-        out uint remoteId, out uint outboundWindow, out uint outboundMaxPacket)
-    {
-        if (payload.Length < 17)
-        {
-            throw new SshException(SshErrorCode.Proto, "truncated CHANNEL_OPEN_CONFIRMATION");
-        }
-
-        // Skip type(1) + recip(4); sender=remoteId at offset 5, window at 9, packet at 13.
-        remoteId = BinaryPrimitives.ReadUInt32BigEndian(payload.Span.Slice(5, 4));
-        outboundWindow = BinaryPrimitives.ReadUInt32BigEndian(payload.Span.Slice(9, 4));
-        outboundMaxPacket = BinaryPrimitives.ReadUInt32BigEndian(payload.Span.Slice(13, 4));
     }
 
     /// <summary>
@@ -1151,18 +1148,19 @@ public sealed class SshChannel : IAsyncDisposable
     private async Task ProcessStartupAsync(
         string request, byte[] requestBytes, string? message, CancellationToken cancellationToken)
     {
-        // channel.c:1536-1538 — process_state == end → BAD_USE.
-        if (_processStarted)
-        {
-            throw new InvalidOperationException(
-                "Channel can not be reused: a process has already been started on it.");
-        }
-
+        ThrowIfClosed();
         // Serialize same-channel want_reply cycles (see _requestLock) —
         // exec/shell/subsystem share the reply slot with SetEnvAsync & co.
         await _requestLock.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
+            ThrowIfClosed();
+            if (_processStarted)
+            {
+                throw new InvalidOperationException(
+                    "Channel can not be reused: a process has already been started on it.");
+            }
+
             int extraLength = message is null ? 0 : 4 + Encoding.UTF8.GetByteCount(message);
             await _writer.WriteChannelRequestPacketAsync(RemoteId, requestBytes, wantReply: true,
                 extraLength, message, static (extra, value) =>
@@ -1174,17 +1172,10 @@ public sealed class SshChannel : IAsyncDisposable
                     }
                 }, cancellationToken).ConfigureAwait(false);
 
-            // channel.c:1603-1605 — requirev([SUCCESS, FAILURE]) filtered by the
-            // channel id. WaitForReplyAsync routes interleaved channel-async packets
-            // AND distinguishes our reply from another channel's by recipient id
-            // (cooperative pumper).
-            RawPacket reply = await _router.WaitForReplyAsync(
-                this, s_successOrFailureReplyTypes, cancellationToken)
-                .ConfigureAwait(false);
-
-            // channel.c:1617 — process_state = end (set on BOTH success and failure,
-            // before the branch). Marks the channel non-reusable for any process.
+            // A sent startup consumes the one process slot on success, denial,
+            // or cancellation while waiting for an outcome that may arrive later.
             _processStarted = true;
+            using RawPacket reply = await WaitForRequestReplyAsync(cancellationToken).ConfigureAwait(false);
 
             if (reply.Type == PacketType.ChannelSuccess)
             {
@@ -1589,23 +1580,11 @@ public sealed class SshChannel : IAsyncDisposable
         PacketWriter.ExtraWriter<TState> writeExtra,
         CancellationToken cancellationToken)
     {
-        // channel.c:2362-2365 (parity with WriteDataAsync guard) — refuse any
-        // CHANNEL_REQUEST after the close handshake. Applies uniformly to
-        // exec/shell/subsystem/setenv/pty/window-change/signal/auth-agent.
-        if (_localClose)
-        {
-            throw new SshException(SshErrorCode.ChannelClosed,
-                $"Cannot send '{requestType}' request: this channel has already been closed.");
-        }
-
-        // Serialize same-channel want_reply cycles (see _requestLock).
-        // The lock is held from BEFORE the write until the reply is consumed
-        // (or, for want_reply=false, just the write), so at most one reply per
-        // channel is in flight and the router's single reply slot is never
-        // ambiguous. Reads/writes are unaffected (full-duplex stays concurrent).
+        ThrowIfClosed();
         await _requestLock.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
+            ThrowIfClosed();
             await _writer.WriteChannelRequestPacketAsync(RemoteId, requestTypeBytes,
                 wantReply, extraLength, state, writeExtra, cancellationToken).ConfigureAwait(false);
 
@@ -1614,9 +1593,7 @@ public sealed class SshChannel : IAsyncDisposable
                 return;
             }
 
-            RawPacket reply = await _router.WaitForReplyAsync(
-                this, s_successOrFailureReplyTypes, cancellationToken)
-                .ConfigureAwait(false);
+            using RawPacket reply = await WaitForRequestReplyAsync(cancellationToken).ConfigureAwait(false);
 
             if (reply.Type != PacketType.ChannelSuccess)
             {
@@ -1627,6 +1604,29 @@ public sealed class SshChannel : IAsyncDisposable
         finally
         {
             _requestLock.Release();
+        }
+    }
+
+    private void ThrowIfClosed()
+    {
+        if (_localClose || _remoteClose)
+        {
+            throw new SshException(SshErrorCode.ChannelClosed, "This channel has already been closed.");
+        }
+    }
+
+    // Called only after a successful send, while holding the request lock.
+    private async ValueTask<RawPacket> WaitForRequestReplyAsync(CancellationToken cancellationToken)
+    {
+        try
+        {
+            return await _router.WaitForReplyAsync(this, s_successOrFailureReplyTypes, cancellationToken)
+                .ConfigureAwait(false);
+        }
+        catch
+        {
+            _router.AbandonChannelRequest(this);
+            throw;
         }
     }
 
@@ -1654,46 +1654,8 @@ public sealed class SshChannel : IAsyncDisposable
     /// <param name="buffer">Destination buffer.</param>
     /// <param name="cancellationToken">Cooperative cancellation.</param>
     /// <returns>Bytes read (0 only on peer EOF/CLOSE with empty buffer).</returns>
-    public async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
-    {
-        // Zero-length read: complete immediately with 0 (.NET Stream contract).
-        // The C reference likewise never blocks on an empty buffer
-        // (channel.c:2119 — the copy loop `bytes_read < buflen` cannot run, and
-        // the !bytes_read branch returns 0/EAGAIN).
-        // The previous code entered the wait loop and hung until peer EOF/CLOSE
-        // while silently draining inbound data into the FIFOs.
-        if (buffer.IsEmpty)
-        {
-            return 0;
-        }
-
-        // channel.c:2089-2107 — expand the receiving window first if too narrow.
-        await EnsureInboundWindowAsync(buffer.Length, cancellationToken).ConfigureAwait(false);
-
-        // channel.c:2118-2205 — drain whatever is already buffered.
-        int bytesRead = DrainAndAccountStdout(buffer);
-
-        if (bytesRead == 0)
-        {
-            // channel.c:2207-2218 — nothing buffered. Block on the transport
-            // (pump+route one packet at a time) until data arrives or eof/close.
-            while (!_remoteEof && !_remoteClose)
-            {
-                // channel.c:2111-2113 — drain incoming flow (routes DATA /
-                // WINDOW_ADJUST / EOF / CLOSE / REQUEST to this or other channels).
-                await _router.WaitForStateChangeAsync(this, static channel => channel.HasStdoutDataOrEof(), cancellationToken)
-                    .ConfigureAwait(false);
-                bytesRead = DrainAndAccountStdout(buffer);
-
-                if (bytesRead > 0)
-                {
-                    break;
-                }
-            }
-        }
-
-        return bytesRead;
-    }
+    public ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        => ReadCoreAsync(buffer, stderr: false, cancellationToken);
 
     /// <summary>
     /// Reads stderr from the channel into <paramref name="buffer"/>. Returns the
@@ -1718,95 +1680,41 @@ public sealed class SshChannel : IAsyncDisposable
     /// <param name="cancellationToken">Cooperative cancellation.</param>
     /// <returns>Bytes read (0 only on peer EOF/CLOSE with empty buffer, or in
     /// Ignore mode).</returns>
-    public async ValueTask<int> ReadStderrAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+    public ValueTask<int> ReadStderrAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        => ReadCoreAsync(buffer, stderr: true, cancellationToken);
+
+    private async ValueTask<int> ReadCoreAsync(Memory<byte> buffer, bool stderr, CancellationToken cancellationToken)
     {
-        // Ignore mode: stderr is dropped at delivery; never buffered.
-        if (_extendedDataMode == SshExtendedDataMode.Ignore)
+        if (buffer.IsEmpty || (stderr && _extendedDataMode == SshExtendedDataMode.Ignore))
         {
             return 0;
         }
 
-        // Zero-length read: complete immediately with 0 (.NET Stream contract;
-        // same reasoning as ReadAsync).
-        if (buffer.IsEmpty)
-        {
-            return 0;
-        }
-
-        // channel.c:2089-2107 — expand the receiving window first if too narrow.
         await EnsureInboundWindowAsync(buffer.Length, cancellationToken).ConfigureAwait(false);
-
-        int bytesRead = DrainAndAccountStderr(buffer);
-
-        if (bytesRead == 0)
+        while (true)
         {
-            while (!_remoteEof && !_remoteClose)
+            lock (_windowLock)
             {
-                await _router.WaitForStateChangeAsync(this, static channel => channel.HasStderrDataOrEof(), cancellationToken)
-                    .ConfigureAwait(false);
-                bytesRead = DrainAndAccountStderr(buffer);
-                if (bytesRead > 0)
+                int read = stderr ? DrainStderrInto(buffer.Span) : DrainStdoutInto(buffer.Span);
+                if (!stderr && _extendedDataMode == SshExtendedDataMode.Merge && read < buffer.Length)
                 {
-                    break;
+                    read += DrainStderrInto(buffer.Span.Slice(read));
+                }
+
+                // Only an empty drain and EOF observed together establish end
+                // of stream. Another reader can route data and EOF as a batch.
+                if (read != 0 || _remoteEof || _remoteClose || (stderr && _extendedDataMode == SshExtendedDataMode.Ignore))
+                {
+                    _readAvail -= (uint)read;
+                    _inboundWindow -= (uint)read;
+                    return read;
                 }
             }
-        }
 
-        return bytesRead;
-    }
-
-    /// <summary>
-    /// Drains buffered stdout (plus the MERGE-mode stderr tail) into
-    /// <paramref name="dest"/> and applies the read accounting
-    /// (<c>channel.c:2221-2222</c>: <c>_readAvail -=</c> /
-    /// <c>_inboundWindow -=</c>) in the SAME critical section — the
-    /// pumper's delivery-side bookkeeping can never interleave between the
-    /// drain and the decrements.
-    /// </summary>
-    private int DrainAndAccountStdout(Memory<byte> dest)
-    {
-        lock (_windowLock)
-        {
-            int bytesRead = DrainStdoutInto(dest.Span);
-
-            // channel.c:2155-2166 — MERGE mode: EXTENDED_DATA (stderr) is also
-            // returned via stream_id=0 reads. Drained AFTER stdout (divergence
-            // from libssh2's arrival-order preservation).
-            if (_extendedDataMode == SshExtendedDataMode.Merge && bytesRead < dest.Length)
-            {
-                bytesRead += DrainStderrInto(dest.Span.Slice(bytesRead));
-            }
-
-            if (bytesRead > 0)
-            {
-                // channel.c:2221-2222 — read_avail -= bytes_read; remote.window_size -= bytes_read.
-                _readAvail -= (uint)bytesRead;
-                _inboundWindow -= (uint)bytesRead;
-            }
-
-            return bytesRead;
-        }
-    }
-
-    /// <summary>
-    /// Stderr counterpart of <see cref="DrainAndAccountStdout"/>: drains the
-    /// stderr FIFO and applies the same read accounting under
-    /// <see cref="_windowLock"/>.
-    /// </summary>
-    private int DrainAndAccountStderr(Memory<byte> dest)
-    {
-        lock (_windowLock)
-        {
-            int bytesRead = DrainStderrInto(dest.Span);
-
-            if (bytesRead > 0)
-            {
-                // channel.c:2221-2222 — read_avail -= bytes_read; remote.window_size -= bytes_read.
-                _readAvail -= (uint)bytesRead;
-                _inboundWindow -= (uint)bytesRead;
-            }
-
-            return bytesRead;
+            AfterEmptyDrainForTest?.Invoke();
+            await _router.WaitForDataAsync(this, stderr
+                ? static channel => channel.HasStderrDataOrEof()
+                : static channel => channel.HasStdoutDataOrEof(), cancellationToken).ConfigureAwait(false);
         }
     }
 
@@ -1837,16 +1745,16 @@ public sealed class SshChannel : IAsyncDisposable
     {
         lock (_windowLock)
         {
-            return _stderrBuffer.Count > 0 || _remoteEof || _remoteClose;
+            return _stderrBuffer.Count > 0 || _remoteEof || _remoteClose || _extendedDataMode == SshExtendedDataMode.Ignore;
         }
     }
 
-    /// <summary>The outbound window has credit.</summary>
+    /// <summary>Writing can resume or the channel has closed.</summary>
     private bool HasOutboundCredit()
     {
         lock (_windowLock)
         {
-            return _outboundWindow != 0;
+            return _outboundWindow != 0 || _remoteClose || _localClose;
         }
     }
 
@@ -2074,11 +1982,7 @@ public sealed class SshChannel : IAsyncDisposable
         int streamId, ReadOnlyMemory<byte> data, CancellationToken cancellationToken)
     {
         // channel.c:2362-2370 — refuse writes after close / EOF.
-        if (_localClose)
-        {
-            throw new SshException(SshErrorCode.ChannelClosed,
-                "Cannot write: this channel has already been closed.");
-        }
+        ThrowIfClosed();
 
         if (_localEof)
         {
@@ -2113,6 +2017,7 @@ public sealed class SshChannel : IAsyncDisposable
                 // failure rolls the reservation back so the books stay exact.
                 lock (_windowLock)
                 {
+                    ThrowIfClosed();
                     if (_outboundWindow == 0)
                     {
                         chunk = 0;
@@ -2278,18 +2183,16 @@ public sealed class SshChannel : IAsyncDisposable
         // gave up waiting).
         _localClose = true;
 
-        // channel.c:2857-2873 — unregister so subsequent packets for this channel
-        // are dropped (the router no longer knows it).
-        _router.Unregister(this);
+        // A matching reply may precede CLOSE in the same batch. Let the
+        // request consume it before Unregister clears its slot. Only wait
+        // once CLOSE has terminated any outstanding reply wait.
+        if (_remoteClose)
+        {
+            await _requestLock.WaitAsync(CancellationToken.None).ConfigureAwait(false);
+            _requestLock.Release();
+        }
 
-        // Release the request-serialization semaphore. Same pattern as
-        // PacketWriter's _writeLock: new request cycles after dispose fail fast
-        // on the _localClose guard before reaching the lock; a request that
-        // checked _localClose just before the dispose parked on the lock stays
-        // parked until its token cancels (the teardown above waits for no
-        // in-flight request — acceptable, mirroring the C's single-threaded
-        // close, where no concurrent request can exist).
-        _requestLock.Dispose();
+        _router.Unregister(this);
     }
 
     // ── EOF / CLOSE public surface ──────────────────────

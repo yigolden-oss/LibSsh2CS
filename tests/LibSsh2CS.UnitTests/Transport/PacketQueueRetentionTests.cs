@@ -3,6 +3,7 @@ using System.Buffers.Binary;
 using System.IO.Pipelines;
 
 using LibSsh2CS.Transport;
+using LibSsh2CS.UnitTests.Channel;
 
 namespace LibSsh2CS.UnitTests.Transport;
 
@@ -16,6 +17,176 @@ public class PacketQueueRetentionTests
     private const int MaxStashedTotal = 64;
 
     private static CancellationToken Token => TestContext.Current.CancellationToken;
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task EmptyPayload_DuringRekeyOrDrain_ReportsProtocolError(bool drain)
+    {
+        // The padding fills the whole frame, leaving no message number.
+        byte[] empty = new byte[16];
+        BinaryPrimitives.WriteUInt32BigEndian(empty, 12);
+        empty[4] = 11;
+        using PacketQueue queue = BuildQueueWith(empty);
+        SshException ex = await Assert.ThrowsAsync<SshException>(async () =>
+        {
+            using RawPacket packet = drain
+                ? await queue.TryTakeAvailableAsync(Token)
+                : await queue.WaitForTypeAsync(PacketType.KexInit, Token);
+        });
+
+        Assert.Equal(SshErrorCode.Proto, ex.ErrorCode);
+    }
+
+    [Fact]
+    public async Task InlineRekey_DeliversDeferredDataWithoutWaitingForAnotherPacket()
+    {
+        var pool = new TrackingPayloadPool();
+        using var h = new ChannelTestHarness(pool);
+        SshChannel channel = h.CreateChannel();
+        h.Queue.InitialKex = false;
+        h.Queue.RekeyTriggerAsync = async ct =>
+        {
+            using RawPacket kex = await h.Queue.WaitForTypeAsync(PacketType.KexInit, ct);
+            using RawPacket keys = await h.Queue.WaitForTypeAsync(PacketType.NewKeys, ct);
+        };
+
+        await h.FeedInboundAsync(
+            BuildCleartextPacket(PacketType.KexInit, [PacketType.KexInit]),
+            BuildCleartextPacket(PacketType.ChannelData, ChannelTestHarness.BuildChannelDataPayload(channel.LocalId, [42])),
+            BuildCleartextPacket(PacketType.NewKeys, [PacketType.NewKeys]));
+        h.CompleteInbound();
+
+        byte[] output = new byte[1];
+        Assert.Equal(1, await channel.ReadAsync(output, Token));
+        Assert.Equal(42, output[0]);
+        Assert.Equal(0, pool.Outstanding);
+    }
+
+    [Theory]
+    [InlineData(2)]
+    [InlineData(9)]
+    [InlineData(128)]
+    public async Task RekeyWait_DrainsEarlierChannelPacketsBeforeNewPipeInput(int count)
+    {
+        var pool = new TrackingPayloadPool();
+        using var h = new ChannelTestHarness(pool);
+        h.Queue.InitialKex = false;
+        SshChannel channel = h.CreateChannel();
+        byte[] expected = Enumerable.Range(1, count).Select(n => (byte)n).ToArray();
+        foreach (byte b in expected)
+        {
+            await h.FeedInboundAsync(BuildCleartextPacket(PacketType.ChannelData,
+                ChannelTestHarness.BuildChannelDataPayload(channel.LocalId, [b])));
+        }
+
+        await h.FeedInboundAsync(BuildCleartextPacket(PacketType.KexInit, [PacketType.KexInit]));
+        using RawPacket kex = await h.Queue.WaitForTypeAsync(PacketType.KexInit, Token);
+        await h.FeedInboundAsync(BuildCleartextPacket(PacketType.ChannelEof,
+            ChannelTestHarness.BuildEofPayload(channel.LocalId)));
+
+        var data = new List<byte>();
+        byte[] buffer = new byte[7];
+        int read;
+        while ((read = await channel.ReadAsync(buffer, Token)) != 0)
+        {
+            data.AddRange(buffer.AsSpan(0, read));
+        }
+
+        Assert.Equal(expected, data);
+        Assert.Equal(channel.InboundWindowInitial - (uint)count, channel.InboundWindow);
+        Assert.Equal(0u, channel.ReadAvail);
+        Assert.Equal(0, pool.Outstanding);
+        Assert.Equal(count, pool.Returns);
+    }
+
+    [Fact]
+    public async Task RekeyWait_DeferredStdoutAndStderrShareReceiveCredit_OverflowFailsAndReturnsLeases()
+    {
+        var pool = new TrackingPayloadPool();
+        using var h = new ChannelTestHarness(pool);
+        h.Queue.InitialKex = false;
+        SshChannel channel = h.CreateChannel(inboundWindow: 3);
+        await h.FeedInboundAsync(
+            BuildCleartextPacket(PacketType.ChannelData,
+                ChannelTestHarness.BuildChannelDataPayload(channel.LocalId, [1, 2])),
+            BuildCleartextPacket(PacketType.ChannelExtendedData,
+                ChannelTestHarness.BuildChannelExtendedDataPayload(channel.LocalId, 1, [3, 4])),
+            BuildCleartextPacket(PacketType.KexInit, [PacketType.KexInit]));
+
+        SshException ex = await Assert.ThrowsAsync<SshException>(
+            async () => await h.Queue.WaitForTypeAsync(PacketType.KexInit, Token));
+        Assert.Equal(SshErrorCode.Proto, ex.ErrorCode);
+        h.Router.Dispose();
+        Assert.Equal(0, pool.Outstanding);
+        Assert.Equal(2, pool.Returns);
+    }
+
+    [Theory]
+    [InlineData(4097, 1)]      // Packet count bound.
+    [InlineData(256, 32768)]   // Eight MiB plus channel headers.
+    public async Task RekeyWait_AggregateLimitFailsExplicitlyAndReleasesAllLeases(int count, int size)
+    {
+        // Spread the load over independently valid receive windows. A limit
+        // on a single channel cannot bound the total retained by a session.
+        var pool = new TrackingPayloadPool();
+        var frames = new List<byte[]>();
+        for (int i = 0; i < count; i++)
+        {
+            byte[] payload = ChannelTestHarness.BuildChannelDataPayload((uint)(i % 4), new byte[size]);
+            frames.Add(BuildCleartextPacket(PacketType.ChannelData, payload));
+        }
+        frames.Add(BuildCleartextPacket(PacketType.KexInit, [PacketType.KexInit]));
+
+        using PacketQueue queue = BuildQueueWith(Concat(frames), pool);
+        SshException ex = await Assert.ThrowsAsync<SshException>(
+            async () => await queue.WaitForTypeAsync(PacketType.KexInit, Token));
+        Assert.Equal(SshErrorCode.Proto, ex.ErrorCode);
+        Assert.Equal(count - 1, pool.Outstanding);
+        queue.Dispose();
+        Assert.Equal(0, pool.Outstanding);
+        Assert.Equal(count, pool.Returns);
+    }
+
+    [Fact]
+    public async Task RekeyWait_MultipleWindowAdjustments_AreAllAppliedBeforeData()
+    {
+        using var h = new ChannelTestHarness();
+        h.Queue.InitialKex = false;
+        SshChannel channel = h.CreateChannel(outboundWindow: 0);
+        for (int i = 0; i < 9; i++)
+        {
+            await h.FeedInboundAsync(BuildCleartextPacket(PacketType.ChannelWindowAdjust,
+                ChannelTestHarness.BuildWindowAdjustPayload(channel.LocalId, 1)));
+        }
+        await h.FeedInboundAsync(BuildCleartextPacket(PacketType.KexInit, [PacketType.KexInit]));
+        using RawPacket kex = await h.Queue.WaitForTypeAsync(PacketType.KexInit, Token);
+        await h.FeedInboundAsync(BuildCleartextPacket(PacketType.ChannelData,
+            ChannelTestHarness.BuildChannelDataPayload(channel.LocalId, [42])));
+
+        Assert.Equal(1, await channel.ReadAsync(new byte[1], Token));
+        Assert.Equal(9u, channel.OutboundWindow);
+    }
+
+    [Fact]
+    public async Task RekeyWait_MixedPacketTypesRetainArrivalOrder()
+    {
+        using var h = new ChannelTestHarness();
+        h.Queue.InitialKex = false;
+        SshChannel channel = h.CreateChannel();
+        await h.FeedInboundAsync(
+            BuildCleartextPacket(PacketType.ChannelExtendedData,
+                ChannelTestHarness.BuildChannelExtendedDataPayload(channel.LocalId, 1, [42])),
+            BuildCleartextPacket(PacketType.ChannelData,
+                ChannelTestHarness.BuildChannelDataPayload(channel.LocalId, [43])),
+            BuildCleartextPacket(PacketType.KexInit, [PacketType.KexInit]));
+
+        using RawPacket kex = await h.Queue.WaitForTypeAsync(PacketType.KexInit, Token);
+        await h.Router.PumpOnceAsync(Token);
+        Assert.Equal(new byte[] { 42 }, Assert.Single(channel.PeekStderr()));
+        await h.Router.PumpOnceAsync(Token);
+        Assert.Equal(new byte[] { 43 }, channel.TryDequeueStdout());
+    }
 
     [Fact]
     public async Task WaitForTypeAsync_UnexpectedPacketsOfOneType_StashIsBounded()

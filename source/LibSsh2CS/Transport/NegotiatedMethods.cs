@@ -46,7 +46,7 @@ internal sealed record NegotiatedMethods
     public required string CompSc { get; init; }
 
     /// <summary>
-    /// True iff the server's kex name-list contained
+    /// True iff the server's initial kex name-list contained
     /// <c>kex-strict-s-v00@openssh.com</c> (Terrapin mitigation, OpenSSH 9.6+).
     /// When true, the transport enforces: KEXINIT must be the first packet, no
     /// unexpected packet types during INITIAL_KEX, and seqno resets to 0 after

@@ -1,5 +1,6 @@
 using System.Buffers.Text;
 
+using LibSsh2CS.IO;
 using LibSsh2CS.Util;
 
 namespace LibSsh2CS.UnitTests.KnownHosts;
@@ -177,6 +178,100 @@ public class KnownHostsFileTests
     }
 
     // ── WriteFileAsync ───────────────────────────────────────────────
+
+    [Fact]
+    public async Task WriteFileAsync_ReplacesFileAndPreservesPermissions()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        using var hosts = new SshKnownHosts();
+        string path = Path.GetTempFileName();
+        try
+        {
+            const UnixFileMode Mode = UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.GroupRead;
+            await File.WriteAllTextAsync(path, "original", ct);
+            if (!OperatingSystem.IsWindows())
+            {
+                File.SetUnixFileMode(path, Mode);
+            }
+
+            await using var previous = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            await hosts.WriteFileAsync(path, cancellationToken: ct);
+            Assert.Empty(await File.ReadAllBytesAsync(path, ct));
+            byte[] data = new byte[8];
+            await previous.ReadExactlyAsync(data, ct);
+            Assert.Equal("original"u8.ToArray(), data);
+            if (!OperatingSystem.IsWindows())
+            {
+                Assert.Equal(Mode, File.GetUnixFileMode(path));
+            }
+        }
+        finally
+        {
+            File.Delete(path);
+        }
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task AtomicWrite_InterruptedAfterPartialWrite_PreservesOriginalAndRemovesTemporaryFile(bool cancel)
+    {
+        using var stop = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        DirectoryInfo directory = Directory.CreateTempSubdirectory();
+        string path = Path.Combine(directory.FullName, "known_hosts");
+        try
+        {
+            await File.WriteAllTextAsync(path, "original", stop.Token);
+            Task save = AsyncFileIO.WriteAtomicallyAsync(path, async (stream, token) =>
+            {
+                await stream.WriteAsync("partial"u8.ToArray(), token);
+                await stream.FlushAsync(token);
+                if (cancel)
+                {
+                    await stop.CancelAsync();
+                    return;
+                }
+                throw new IOException("Injected write failure");
+            }, stop.Token);
+
+            if (cancel)
+            {
+                await Assert.ThrowsAnyAsync<OperationCanceledException>(() => save);
+            }
+            else
+            {
+                await Assert.ThrowsAsync<IOException>(() => save);
+            }
+            Assert.Equal("original", await File.ReadAllTextAsync(path, TestContext.Current.CancellationToken));
+            Assert.Equal(path, Assert.Single(Directory.GetFiles(directory.FullName)));
+        }
+        finally
+        {
+            directory.Delete(recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task WriteFileAsync_NewFileIsPrivateOnUnix()
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        using var hosts = new SshKnownHosts();
+        DirectoryInfo directory = Directory.CreateTempSubdirectory();
+        string path = Path.Combine(directory.FullName, "known_hosts");
+        try
+        {
+            await hosts.WriteFileAsync(path, cancellationToken: TestContext.Current.CancellationToken);
+            Assert.Equal(UnixFileMode.UserRead | UnixFileMode.UserWrite, File.GetUnixFileMode(path));
+        }
+        finally
+        {
+            directory.Delete(recursive: true);
+        }
+    }
 
     [Fact]
     public async Task WriteFileAsync_WritesAllEntries()

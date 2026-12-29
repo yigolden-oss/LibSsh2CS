@@ -1,5 +1,3 @@
-using System.Collections.Concurrent;
-
 using LibSsh2CS.Transport;
 
 namespace LibSsh2CS;
@@ -18,9 +16,9 @@ namespace LibSsh2CS;
 /// <para>
 /// <b>Lifecycle.</b> Create via <see cref="SshSession.ListenForwardAsync"/>.
 /// Callers <see cref="AcceptAsync">accept</see> incoming channels from the
-/// queue; <see cref="DisposeAsync"/> sends
-/// <c>cancel-tcpip-forward</c> to the server, drains the queue (disposing
-/// each queued channel), and unregisters from the session.
+/// queue. <see cref="DisposeAsync"/> unregisters the listener, stops
+/// pending accepts and drains the queue. While the session is open it
+/// also sends <c>cancel-tcpip-forward</c> to the server.
 /// </para>
 /// <para>
 /// <b>Handle base.</b> <see cref="IAsyncDisposable"/> (not
@@ -38,28 +36,12 @@ namespace LibSsh2CS;
 /// </remarks>
 public sealed class SshListener : IAsyncDisposable
 {
-    // Back-reference to the owning session — used to send cancel-tcpip-forward
-    // on Dispose and to look up the writer/router when constructing inbound
-    // channels. Stored weakly? No — libssh2 keeps a strong ref
-    // (listener->session) and the listener is unregistered from the session
-    // on Dispose, so the cycle is broken by explicit teardown.
     private readonly SshSession _session;
-    private readonly string _host;
-    private readonly int _port;       // set from reply body when caller passes 0
-    private readonly int _queueMaxSize;
-
-    private readonly ConcurrentQueue<SshChannel> _acceptQueue = new();
-    // SemaphoreSlim(0, int.MaxValue): counts the number of unconsumed
-    // TryEnqueueAccept signals. Each Enqueue releases 1; each AcceptAsync
-    // consumes 1 via WaitAsync. The unbounded max lets TryEnqueueAccept
-    // Release() up to QueueMaxSize times without overflow; the queue itself
-    // enforces QueueMaxSize. Dispose() releases once per parked AcceptAsync
-    // waiter (tracked by _acceptWaiters under _acceptGate) so every waiter
-    // observes IsDisposed instead of hanging forever on a disposed semaphore.
-    private readonly SemaphoreSlim _acceptSignal = new(0, int.MaxValue);
+    private readonly ChannelRouter _router;
     private readonly object _acceptGate = new();
-    private int _acceptWaiters;
-    private bool _disposed;
+    private readonly Queue<SshChannel> _acceptQueue = new();
+    private readonly CancellationTokenSource _stopAccepts = new();
+    private volatile bool _disposed;
 
     /// <summary>
     /// Internal constructor — listeners are created exclusively by
@@ -70,13 +52,14 @@ public sealed class SshListener : IAsyncDisposable
     internal SshListener(SshSession session, string host, int port, int queueMaxSize)
     {
         _session = session;
-        _host = host;
-        _port = port;
-        _queueMaxSize = queueMaxSize;
+        _router = session.ChannelRouter!;
+        Host = host;
+        BoundPort = port;
+        QueueMaxSize = queueMaxSize;
     }
 
     /// <summary>The host the listener is bound to on the server side.</summary>
-    public string Host => _host;
+    public string Host { get; }
 
     /// <summary>
     /// The port the listener is bound to. When the caller passed
@@ -84,17 +67,26 @@ public sealed class SshListener : IAsyncDisposable
     /// this is the server-assigned port (parsed from the
     /// <c>REQUEST_SUCCESS</c> body).
     /// </summary>
-    public int BoundPort => _port;
+    public int BoundPort { get; }
 
     /// <summary>
     /// The maximum number of un-Accept()ed channels that may be queued before
     /// the router starts refusing inbound <c>"forwarded-tcpip"</c> opens with
     /// <c>SSH_OPEN_RESOURCE_SHORTAGE</c> (parity <c>packet.c:147-155</c>).
     /// </summary>
-    public int QueueMaxSize => _queueMaxSize;
+    public int QueueMaxSize { get; }
 
     /// <summary>Number of channels currently waiting in the accept queue.</summary>
-    public int QueuedCount => _acceptQueue.Count;
+    public int QueuedCount
+    {
+        get
+        {
+            lock (_acceptGate)
+            {
+                return _acceptQueue.Count;
+            }
+        }
+    }
 
     /// <summary>True after <see cref="DisposeAsync"/> has been called.</summary>
     public bool IsDisposed => _disposed;
@@ -106,38 +98,29 @@ public sealed class SshListener : IAsyncDisposable
     /// C idiom where 0 disables the limit).
     /// </summary>
     internal bool CanAcceptMore()
-        => _queueMaxSize == 0 || _acceptQueue.Count < _queueMaxSize;
+    {
+        lock (_acceptGate)
+        {
+            return CanEnqueue;
+        }
+    }
 
-    /// <summary>
-    /// Enqueues an incoming <c>"forwarded-tcpip"</c> channel for the next
-    /// AcceptAsync call. Internal — called by <see cref="ChannelRouter"/>'s
-    /// inbound-dispatch path (parity <c>packet.c:233-238</c>).
-    /// </summary>
-    /// <remarks>
-    /// Returns false (and leaves the channel un-enqueued) when the queue is at
-    /// <see cref="QueueMaxSize"/> (and the limit is non-zero); the router
-    /// refuses the inbound open with <c>SSH_OPEN_RESOURCE_SHORTAGE</c> BEFORE
-    /// sending a confirmation (parity with the C's pre-allocation capacity
-    /// check at packet.c:147-155).
-    /// </remarks>
+    private bool CanEnqueue => !_disposed && (QueueMaxSize == 0 || _acceptQueue.Count < QueueMaxSize);
+
+    // The router checks capacity before confirming the open. Disposal can
+    // still win while that write is in flight, so check again under the gate.
     internal bool TryEnqueueAccept(SshChannel channel)
     {
-        // Guard against the dispose/dispatch race: DisposeAsync unregisters
-        // from the session before disposing the semaphore, but a router
-        // dispatch already in flight can still reach us.
-        if (_disposed || !CanAcceptMore())
+        lock (_acceptGate)
         {
-            return false;
-        }
+            if (!CanEnqueue)
+            {
+                return false;
+            }
 
-        _acceptQueue.Enqueue(channel);
-        // Release one waiter in AcceptAsync (if any). SemaphoreSlim.Release
-        // throws if the count would exceed the initial count (1) — that does
-        // NOT happen here because we use WaitAsync(0)/try-pattern in Accept.
-        // Instead we use a no-block release that simply signals "state
-        // changed".
-        _acceptSignal.Release();
-        return true;
+            _acceptQueue.Enqueue(channel);
+            return true;
+        }
     }
 
     /// <summary>
@@ -154,75 +137,68 @@ public sealed class SshListener : IAsyncDisposable
     /// while waiting.</exception>
     public async Task<SshChannel> AcceptAsync(CancellationToken cancellationToken = default)
     {
-        while (true)
+        CancellationToken stop;
+        lock (_acceptGate)
         {
+            if (_disposed)
+            {
+                throw ListenerClosed();
+            }
             if (_acceptQueue.TryDequeue(out SshChannel? channel))
             {
                 return channel;
             }
+            stop = _stopAccepts.Token;
+        }
 
-            if (_disposed)
+        // The queue is the only record of available channels. An empty
+        // accept can own the session's next read or wait for another reader
+        // to publish an open. Disposal must interrupt either kind of wait.
+        using CancellationTokenSource? linked = cancellationToken.CanBeCanceled
+            ? CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, stop) : null;
+        try
+        {
+            while (true)
             {
-                throw new SshException(SshErrorCode.ChannelUnknown,
-                    "Listener was disposed while waiting for an incoming channel.");
-            }
-
-            // Park until TryEnqueueAccept signals. The semaphore counts up by
-            // 1 per enqueued channel; we consume 1 per dequeue attempt. We
-            // use WaitAsync() — if the queue already has a backlog, this
-            // returns immediately. The waiter count and the WaitAsync
-            // registration are done under _acceptGate so DisposeAsync can
-            // atomically mark _disposed and release every parked waiter
-            // without racing a new waiter into a disposed semaphore.
-            Task waitTask;
-            lock (_acceptGate)
-            {
-                if (_disposed)
-                {
-                    throw new SshException(SshErrorCode.ChannelUnknown,
-                        "Listener was disposed while waiting for an incoming channel.");
-                }
-
-                _acceptWaiters++;
-                try
-                {
-                    waitTask = _acceptSignal.WaitAsync(cancellationToken);
-                }
-                catch
-                {
-                    _acceptWaiters--;
-                    throw;
-                }
-            }
-
-            try
-            {
-                await waitTask.ConfigureAwait(false);
-            }
-            finally
-            {
+                await _router.WaitForAcceptAsync(this, linked?.Token ?? stop, cancellationToken).ConfigureAwait(false);
                 lock (_acceptGate)
                 {
-                    _acceptWaiters--;
+                    if (_disposed)
+                    {
+                        throw ListenerClosed();
+                    }
+                    if (_acceptQueue.TryDequeue(out SshChannel? channel))
+                    {
+                        return channel;
+                    }
                 }
             }
         }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw new OperationCanceledException(cancellationToken);
+        }
+        catch (OperationCanceledException) when (_disposed)
+        {
+            throw ListenerClosed();
+        }
+        catch (ObjectDisposedException) when (_disposed)
+        {
+            throw ListenerClosed();
+        }
+
+        static SshException ListenerClosed() => new(SshErrorCode.ChannelUnknown,
+            "Listener was disposed while waiting for an incoming channel.");
     }
 
     /// <summary>
-    /// Stops the listener: sends <c>SSH_MSG_GLOBAL_REQUEST "cancel-tcpip-forward"</c>
-    /// with <c>want_reply=0</c>, drains the accept queue (disposing each
-    /// queued channel), and unregisters from the session. Mirrors
-    /// <c>_libssh2_channel_forward_cancel</c> (<c>channel.c:718-798</c>).
-    /// Safe to call multiple times — subsequent calls are no-ops.
+    /// Stops the listener, wakes pending accepts and closes queued channels.
+    /// Sends <c>cancel-tcpip-forward</c> with <c>want_reply=0</c> unless the
+    /// entire session is closing. Safe to call multiple times.
     /// </summary>
     public async ValueTask DisposeAsync()
     {
-        if (_disposed)
-        {
-            return;
-        }
-
+        SshChannel[] queued;
         lock (_acceptGate)
         {
             if (_disposed)
@@ -231,49 +207,49 @@ public sealed class SshListener : IAsyncDisposable
             }
 
             _disposed = true;
-
-            // Wake every parked AcceptAsync waiter so they observe IsDisposed.
-            // A single Release would leave all but one parked forever on a
-            // disposed SemaphoreSlim.
-            for (int i = 0; i < _acceptWaiters; i++)
-            {
-                _acceptSignal.Release();
-            }
+            queued = _acceptQueue.ToArray();
+            _acceptQueue.Clear();
         }
 
-        // Unregister from the session FIRST so the router can no longer
-        // dispatch inbound opens into this listener — previously the registry
-        // entry outlived the semaphore (disposed below), so a racing inbound
-        // open could Release a disposed SemaphoreSlim from inside the pump. TryEnqueueAccept also guards _disposed.
         _session.UnregisterListener(this);
+        await _stopAccepts.CancelAsync().ConfigureAwait(false);
+        _stopAccepts.Dispose();
 
-        // Send cancel-tcpip-forward (channel.c:743-749). want_reply=0 —
-        // fire-and-forget per libssh2. UTF-8 encode (the C sends raw bytes).
+        // A session disconnect tears down all forwards and channels. Never
+        // start a channel close handshake against a session that is exiting.
+        bool canSend = false;
         try
         {
-            await _session.SendForwardRequestAsync(
-                name: "cancel-tcpip-forward",
-                host: _host,
-                port: _port,
-                wantReply: false,
-                cancellationToken: CancellationToken.None).ConfigureAwait(false);
-        }
-        catch (SshException)
-        {
-            // Parity channel.c:770-774 — even if the send fails, the listener
-            // is still torn down locally (queue drained + unregistered).
-        }
-
-        // Drain + dispose queued channels (channel.c:780-789).
-        while (_acceptQueue.TryDequeue(out SshChannel? ch))
-        {
-            try
+            if (!_session.IsDisposed)
             {
-                await ch.DisposeAsync().ConfigureAwait(false);
+                await _router.SendGlobalRequestAsync("cancel-tcpip-forward", GlobalRequest.GetForwardExtraLength(Host),
+                    (Host, BoundPort), GlobalRequest.WriteForwardExtra, wantReply: false, discardReply: false,
+                    onSuccess: null, CancellationToken.None).ConfigureAwait(false);
+                canSend = true;
             }
-            catch (SshException) { }
         }
-
-        _acceptSignal.Dispose();
+        catch (Exception ex) when (ex is SshException or OperationCanceledException or ObjectDisposedException)
+        {
+            // The server cannot acknowledge further cleanup on a failed transport.
+        }
+        finally
+        {
+            foreach (SshChannel channel in queued)
+            {
+                if (canSend && !_session.IsDisposed)
+                {
+                    try
+                    {
+                        await channel.DisposeAsync().ConfigureAwait(false);
+                        continue;
+                    }
+                    catch (Exception ex) when (ex is SshException or OperationCanceledException or ObjectDisposedException)
+                    {
+                        canSend = false;
+                    }
+                }
+                _router.Unregister(channel);
+            }
+        }
     }
 }

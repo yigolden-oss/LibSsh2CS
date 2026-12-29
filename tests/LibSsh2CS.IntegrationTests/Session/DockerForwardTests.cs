@@ -46,8 +46,7 @@ public sealed class DockerForwardTests : IDisposable
 
     /// <summary>
     /// Caller-driven keepalive with wantReply=true against a live server. The
-    /// server is required to respond to <c>keepalive@libssh2.org</c> with
-    /// <c>SSH_MSG_REQUEST_SUCCESS</c> (OpenSSH does so unconditionally). Verifies
+    /// server can send either global success or failure. Verifies
     /// <see cref="SshSession.SendKeepAliveAsync"/> completes (does not hang) and
     /// returns the configured interval.
     /// </summary>
@@ -273,38 +272,64 @@ public sealed class DockerForwardTests : IDisposable
             host: "127.0.0.1", port: 0, cancellationToken: cancellationToken);
         Assert.True(listener.BoundPort > 0, "server should assign a non-zero bound port");
 
-        // Trigger a connection from inside the container: nc connects to the
-        // bound port, sends "HELLO", then waits for socket data. -w2 sets a
-        // 2-second idle timeout (BusyBox nc -w) so nc exits on its own
-        // without the client having to close the inbound channel first.
-        await using SshChannel execChannel = await session.OpenSessionAsync(cancellationToken);
-        await execChannel.ExecAsync(
-            "sh -c 'printf HELLO | nc -w2 127.0.0.1 " + listener.BoundPort + "'",
-            cancellationToken);
+        // Start nc through Docker's independent control connection. Accept
+        // must dispatch the first CHANNEL_OPEN with no other SSH operation.
+        using var stop = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        stop.CancelAfter(TimeSpan.FromSeconds(20));
+        Task<SshChannel> accept = listener.AcceptAsync(stop.Token);
+        Assert.False(accept.IsCompleted);
+        Task<string> connect = container.ExecAsync($"printf HELLO | nc -w 5 127.0.0.1 {listener.BoundPort}", stop.Token);
 
-        // Pump the transport until nc exits. AcceptAsync parks on a semaphore
-        // (it does NOT pump), so GetExitStatusAsync is the pump that delivers
-        // the server's forwarded-tcpip CHANNEL_OPEN to the listener's queue.
-        await execChannel.GetExitStatusAsync(cancellationToken);
-
-        // The forwarded-tcpip CHANNEL_OPEN was routed during the pump above;
-        // AcceptAsync should dequeue immediately. The 5-s timeout is a safety
-        // net in case the CHANNEL_OPEN arrives late.
-        using var acceptCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        acceptCts.CancelAfter(TimeSpan.FromSeconds(5));
-        SshChannel inbound = await listener.AcceptAsync(acceptCts.Token);
-        await using (inbound)
+        await using SshChannel inbound = await accept;
+        byte[] message = new byte[5];
+        int offset = 0;
+        while (offset < message.Length)
         {
-            Assert.True(inbound.LocalId > 0, "inbound channel should have a valid local id");
-
-            // Read the data nc sent through the tunnel. The CHANNEL_DATA was
-            // buffered during the GetExitStatusAsync pump.
-            byte[] buf = new byte[256];
-            using var readCts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
-            int n = await inbound.ReadAsync(buf, readCts.Token);
-            string received = Encoding.ASCII.GetString(buf, 0, n);
-            Assert.Contains("HELLO", received);
+            int n = await inbound.ReadAsync(message.AsMemory(offset), stop.Token);
+            Assert.True(n > 0);
+            offset += n;
         }
+
+        Assert.Equal("HELLO", Encoding.ASCII.GetString(message));
+        await inbound.SendEofAsync(stop.Token);
+        await connect;
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ForwardListen_SessionDispose_ClosesAllLiveListeners(bool sendKeepAlive)
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        await using SshDockerContainer container = await _alpineNoKey.StartContainerAsync(_loggerFactory, ct);
+        using TcpClient client = await container.ConnectTcpAsync(ct);
+        NetworkStream stream = client.GetStream();
+        await using var session = new SshSession();
+        await session.HandshakeAsync(stream, (_, _, _) => Task.FromResult(true), ct);
+        await session.AuthenticateWithPasswordAsync(
+            SshDockerFixture.TestUser, SshDockerFixture.TestPassword, cancellationToken: ct);
+
+        if (sendKeepAlive)
+        {
+            session.ConfigureKeepAlive(wantReply: true, intervalSeconds: 30);
+            await session.SendKeepAliveAsync(ct);
+        }
+        SshListener first = await session.ListenForwardAsync("127.0.0.1", 0, cancellationToken: ct);
+        SshListener second = await session.ListenForwardAsync("127.0.0.1", 0, cancellationToken: ct);
+        Assert.InRange(first.BoundPort, 1, 65535);
+        Assert.InRange(second.BoundPort, 1, 65535);
+        Assert.NotEqual(first.BoundPort, second.BoundPort);
+
+        Task<SshChannel> pending = first.AcceptAsync(ct);
+        await session.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(10), ct);
+        await session.DisposeAsync();
+
+        Assert.True(first.IsDisposed);
+        Assert.True(second.IsDisposed);
+        SshException ex = await Assert.ThrowsAsync<SshException>(() => pending.WaitAsync(TimeSpan.FromSeconds(5), ct));
+        Assert.Equal(SshErrorCode.ChannelUnknown, ex.ErrorCode);
+        Assert.True(stream.CanRead);
+        Assert.True(stream.CanWrite);
     }
 
     /// <summary>

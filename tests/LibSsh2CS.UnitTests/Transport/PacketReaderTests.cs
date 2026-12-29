@@ -318,6 +318,33 @@ public class PacketReaderTests
         Assert.Equal(3u, reader.Seqno);
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task FailedFrame_ReleasesCallerOwnedInput(bool blocking)
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        byte[] badHeader = [0, 0, 0, 0, 4];
+        PipeReader input = BuildPipeWithBytes(badHeader);
+        await using var reader = new PacketReader(input);
+        SshException ex = await Assert.ThrowsAsync<SshException>(async () =>
+        {
+            if (blocking)
+            {
+                using RawPacket packet = await reader.ReadPacketAsync(ct);
+            }
+            else
+            {
+                reader.TryReadPacket(out _, out _, ct);
+            }
+        });
+        Assert.Equal(SshErrorCode.Decrypt, ex.ErrorCode);
+
+        ReadResult result = await input.ReadAsync(ct);
+        Assert.Equal(badHeader, result.Buffer.FirstSpan.ToArray());
+        input.AdvanceTo(result.Buffer.End);
+    }
+
     // ── EOF with a partial frame (truncated peer) ──────────────────────
 
     [Fact]

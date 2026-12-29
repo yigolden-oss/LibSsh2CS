@@ -21,6 +21,12 @@ public class WaiterCancellationTests
         Assert.Equal(cts.Token, error.CancellationToken);
         Task next = Start(h.Router, channel, kind, TestContext.Current.CancellationToken);
         Assert.False(next.IsCompleted);
+        if (kind == "global")
+        {
+            // Both global calls sent a request. The canceled one still has
+            // a position on the wire, unlike the receive-only channel waits.
+            await h.FeedInboundAsync(ChannelTestHarness.BuildCleartextPacket(PacketType.RequestFailure, [PacketType.RequestFailure]));
+        }
         await h.FeedInboundAsync(Reply(channel, kind));
         await blocker.WaitAsync(TestContext.Current.CancellationToken);
         await next.WaitAsync(TestContext.Current.CancellationToken);

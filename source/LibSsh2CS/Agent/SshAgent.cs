@@ -617,6 +617,21 @@ public sealed class SshAgent : IAsyncDisposable
                 "SshAgent has no transport (disposed mid-call?)");
             await transport.TransactAsync(request, responseWriter, cancellationToken).ConfigureAwait(false);
         }
+        catch (OperationCanceledException) when (_transport is UnixSocketAgentTransport)
+        {
+            // Unix transactions close the socket on cancellation to discard
+            // uncertain framing. Publish that loss before releasing the gate.
+            // Queued cancellation never enters this block. Pageant keeps its
+            // own worker alive independently of the caller.
+            SetConnected(false);
+            if (_ownsTransport)
+            {
+                IAgentTransport lost = _transport;
+                _transport = null;
+                await lost.DisposeAsync().ConfigureAwait(false);
+            }
+            throw;
+        }
         finally
         {
             _operationLock.Release();
